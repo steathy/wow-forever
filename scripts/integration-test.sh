@@ -16,7 +16,7 @@ data=${2:?missing data dir}
 scenario=${3:?missing scenario}
 tag=${image##*:}
 [ "${image%:*}" = bluerocky/forevercore ] || { echo "the image must be bluerocky/forevercore:<tag>" >&2; exit 1; }
-P=""; D=""; UP_PID=""
+P=""; D=""; UP_PID=""; SRV_PID=""
 
 # setup <name>: a fresh project folder with .env, certificates and folders
 setup() {
@@ -46,10 +46,11 @@ up_wait() { wait "$UP_PID"; }
 teardown() {
   [ -n "$D" ] || return 0
   [ -n "$UP_PID" ] && kill "$UP_PID" 2>/dev/null
+  if [ -n "$SRV_PID" ]; then kill "$SRV_PID" 2>/dev/null; exec 8>&-; fi
   dc down -v --remove-orphans >/dev/null 2>&1
   docker run --rm -v "$D:/d" --user 0 --entrypoint rm "$image" -rf /d/logs /d/backups >/dev/null 2>&1
   rm -rf "$D"
-  D=""; P=""; UP_PID=""
+  D=""; P=""; UP_PID=""; SRV_PID=""
 }
 trap teardown EXIT
 health_of() { docker inspect -f '{{.State.Health.Status}}' "$P-$1" 2>/dev/null; }
@@ -59,10 +60,21 @@ wait_healthy() {
 }
 rootq() { docker exec -e MYSQL_PWD="$(sed -n 's/^MYSQL_ROOT_PASSWORD=//p' "$D/.env")" "$P-db" mysql -uroot -N -B -e "$1"; }
 state_all() { rootq "SELECT CONCAT(k, '=', v) FROM forever_deploy.state ORDER BY k" | paste -sd' ' -; }
+# tls_ok <port> <ca-file> [name]: a verified TLS handshake for <name> (default: the login host name)
 tls_ok() {
-  echo | timeout 10 openssl s_client -connect "127.0.0.1:$1" -servername trinity.actual.battle.net \
-    -verify_hostname trinity.actual.battle.net -verify_return_error -CAfile "$2" >/dev/null 2>&1
+  local name=${3:-trinity.actual.battle.net}
+  echo | timeout 10 openssl s_client -connect "127.0.0.1:$1" -servername "$name" \
+    -verify_hostname "$name" -verify_return_error -CAfile "$2" >/dev/null 2>&1
 }
+# wait_for <seconds> <command...>: poll until the command succeeds (1 on timeout)
+wait_for() {
+  local limit=$1 start=$SECONDS
+  shift
+  until "$@"; do (( SECONDS - start > limit )) && return 1; sleep 5; done
+}
+db_init_exited() { [ "$(docker inspect -f '{{.State.Status}}' "$P-db-init" 2>/dev/null)" = exited ]; }
+auto_populating() { [ "$(docker logs "$P-worldserver" 2>&1 | grep -c 'auto populating')" -gt 0 ]; }
+port_accepts() { timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1" 2>/dev/null; }
 login_open() { tls_ok 1119 "$D/pki/ca/forever_root_ca.crt"; }
 # shellcheck disable=SC2016  # expands inside the container
 world_listening() { docker exec "$P-worldserver" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8095' 2>/dev/null; }
@@ -79,7 +91,6 @@ login_closed_until_healthy() {
 }
 
 scenario_fresh() {
-  local srv
   setup fresh
   up_async
   assert_ok "login closed until worldserver is healthy" login_closed_until_healthy 3600
@@ -96,12 +107,17 @@ scenario_fresh() {
   mkdir -p "$D/wrong"
   cp -r "$D/pki/ca" "$D/wrong/"
   CERT_HOST=wrong.actual.battle.net "$repo/scripts/gen-certs.sh" "$D/wrong" >/dev/null 2>&1
+  # stdin stays open through a FIFO (s_server exits on EOF); teardown kills the server on every path
+  mkfifo "$D/wrong/stdin"
   openssl s_server -accept 127.0.0.1:18443 -cert "$D/wrong/forever.cert.pem" -key "$D/wrong/forever.key.pem" -quiet \
-    </dev/null >/dev/null 2>&1 &
-  srv=$!
-  sleep 1
+    <"$D/wrong/stdin" >/dev/null 2>&1 &
+  SRV_PID=$!
+  exec 8>"$D/wrong/stdin"
+  assert_ok "the wrong-name test server accepts connections" wait_for 30 port_accepts 18443
+  assert_ok "positive control: the same server verifies under its own name" \
+    tls_ok 18443 "$D/pki/ca/forever_root_ca.crt" wrong.actual.battle.net
   assert_fails "a trusted certificate for another name is rejected" tls_ok 18443 "$D/pki/ca/forever_root_ca.crt"
-  kill "$srv" 2>/dev/null
+  kill "$SRV_PID" 2>/dev/null; exec 8>&-; SRV_PID=""
   assert_ok "worldserver listens on 8095 inside its container" world_listening
   teardown
 }
@@ -130,9 +146,9 @@ scenario_dump_failure() {
 scenario_interrupted_import() {
   setup interrupted
   dc up -d db-init >/dev/null 2>&1 || { fail "starting database and db-init"; return; }
-  until [ "$(docker inspect -f '{{.State.Status}}' "$P-db-init" 2>/dev/null)" = exited ]; do sleep 5; done
+  wait_for 3600 db_init_exited || { fail "db-init did not exit within 3600 s"; return; }
   dc up -d --no-deps worldserver >/dev/null 2>&1
-  until docker logs "$P-worldserver" 2>&1 | grep -q "auto populating"; do sleep 5; done
+  wait_for 1800 auto_populating || { fail "the first database setup did not start within 1800 s"; return; }
   sleep 20
   docker kill "$P-worldserver" >/dev/null 2>&1
   dc up -d --no-deps worldserver >/dev/null 2>&1
@@ -144,12 +160,17 @@ scenario_interrupted_import() {
 }
 
 scenario_delayed_mysql() {
-  local job rc
+  local job rc start
   setup delayed
   dc run --rm --no-deps -T db-init > "$D/db-init.log" 2>&1 &
   job=$!
   sleep 30
   dc up -d --no-deps database >/dev/null 2>&1
+  start=$SECONDS
+  while kill -0 "$job" 2>/dev/null; do
+    if (( SECONDS - start > 1800 )); then kill "$job" 2>/dev/null; fail "db-init did not finish within 1800 s"; return; fi
+    sleep 2
+  done
   wait "$job"
   rc=$?
   assert_eq "db-init waited for MySQL and succeeded" 0 "$rc"
@@ -167,7 +188,7 @@ scenario_missing_bot_migration() {
   printf 'services:\n  worldserver:\n    volumes:\n      - %s/playerbot_v2:/src/TrinityCore/sql/playerbot_v2:ro\n' "$D" \
     > "$D/docker-compose.override.yml"
   dc up -d db-init >/dev/null 2>&1 || { fail "starting database and db-init"; return; }
-  until [ "$(docker inspect -f '{{.State.Status}}' "$P-db-init" 2>/dev/null)" = exited ]; do sleep 5; done
+  wait_for 3600 db_init_exited || { fail "db-init did not exit within 3600 s"; return; }
   # start each server on its own: naming both in one --no-deps command keeps bnetserver's dependency on a healthy
   # worldserver, which this fixture prevents; bnetserver's own gate must keep login closed
   dc up -d --no-deps worldserver >/dev/null 2>&1 || { fail "starting worldserver"; return; }
@@ -187,6 +208,10 @@ scenario_missing_bot_migration() {
 
 scenario_daemon_restart() {
   local rc
+  if [ "$(id -u)" != 0 ] && ! sudo -n true 2>/dev/null; then
+    fail "daemon-restart needs root or passwordless sudo"
+    return
+  fi
   setup restart
   up_async
   assert_ok "first install: docker compose up succeeded" up_wait
@@ -197,7 +222,7 @@ scenario_daemon_restart() {
   if [ "$(id -u)" = 0 ]; then systemctl restart docker; else sudo -n systemctl restart docker; fi
   rc=$?
   assert_eq "the Docker daemon restarted" 0 "$rc"
-  until docker info >/dev/null 2>&1; do sleep 2; done
+  wait_for 300 docker info >/dev/null 2>&1 || { fail "the Docker daemon was not back within 300 s"; return; }
   assert_ok "after a daemon restart, login stays closed until worldserver is healthy" login_closed_until_healthy 1800
   assert_ok "login opens afterwards" wait_healthy bnetserver 600
   assert_ok "login open (TLS handshake on 1119)" login_open
