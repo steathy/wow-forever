@@ -97,7 +97,7 @@ code 2 and the `.env` variable to use instead.
 |---|---|
 | 1 | An error (missing data, certificates, password, unreachable database, failed dump or update): the message names it. |
 | 2 | An override sets an image-managed key. |
-| 3 | The databases need a decision: the first install did not finish, the bot database has no seed record, an upgrade to another version is in progress, or the image is older than the deployed version. The message says what to do. Nothing is cleared automatically. |
+| 3 | The databases need a decision: the first install (or a restore) did not finish, the bot database has no seed record, an upgrade to another version is in progress, or the image is older than the deployed version. The message says what to do. Nothing is cleared automatically. |
 
 ## Publishing (maintainers)
 

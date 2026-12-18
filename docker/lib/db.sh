@@ -253,12 +253,18 @@ restore_archive() {
   [ "$(q_app "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '$DB_USER' AND ID <> CONNECTION_ID()")" = 0 ] \
     || die 1 "other connections are open: stop worldserver, bnetserver and backup first; nothing was changed"
   log "restoring the $kind archive $(basename "$file")"
+  # From here on the install counts as incomplete until the import brings back the archive's own state (forever_deploy
+  # is the last schema of every archive), so a restore that stops part way ends in exit 3 on the next start instead
+  # of a server on half-dropped databases.
+  q_app "DELETE FROM forever_deploy.state WHERE k = 'install_complete'" \
+    || die 1 "cannot mark the install incomplete before the restore; nothing was dropped"
   for s in $expected; do q_app "DROP DATABASE IF EXISTS \`$s\`" || die 1 "dropping $s failed: restore again before starting"; done
   zcat -- "$file" | mysql_app || die 1 "the import failed: the databases are incomplete, restore again before starting"
   want=$(archive_object_counts "$file")
   # shellcheck disable=SC2086
   got=$(db_object_counts $expected)
-  [ "$want" = "$got" ] || die 1 "restored routines/triggers ($got) differ from the archive ($want)"
+  [ "$want" = "$got" ] \
+    || die 1 "restored but unverified: the routines/triggers ($got) differ from the archive ($want); do not start the server; restore again"
   state_load
   log "restored. Set these two lines in .env, then Update Stack:"
   printf 'FOREVER_TAG=%s\nCLIENT_BUILD=%s\n' "${STATE[deployed_version]:-}" "${STATE[client_build]:-}"

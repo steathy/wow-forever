@@ -210,11 +210,29 @@ section_downgrade() {
   assert_eq "same ref, other sha: no archive or partial file left" "$files" "$(pre_list)"
 }
 
+# Pre-publish review M1: a restore that stops part way leaves the install marked incomplete, so the next start exits 3
+# instead of running on half-dropped databases. The daily archive drops auth, characters, playerbot, forever_deploy
+# in that order; playerbot's DROP is made to fail.
+section_partial_restore() {
+  local daily=/backups/daily/daily-$B-1.sql.gz
+  rootq "REVOKE DROP ON playerbot.* FROM 'trinity'@'%'"
+  FC_ENV=CONFIRM_RESTORE=yes assert_fails "a restore whose DROP fails part way fails" fc "$B" restore "$daily"
+  rootq "GRANT DROP ON playerbot.* TO 'trinity'@'%'"
+  assert_eq "the stopped restore dropped auth" 0 "$(rootq "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'auth'")"
+  assert_eq "the stopped restore left the install marked incomplete" "" "$(st install_complete)"
+  assert_exit "the next start after the stopped restore exits 3" 3 fc "$B" db-prepare
+  FC_ENV=CONFIRM_RESTORE=yes assert_ok "restoring again succeeds" fc "$B" restore "$daily"
+  assert_eq "the restore brought install_complete back" 1 "$(st install_complete)"
+  assert_eq "the restore brought deployed B back" "$B" "$(st deployed_version)"
+  assert_eq "routines and BEFORE triggers after the second restore" "$BASE_ROUTINES $BASE_BEFORE" "$(counts)"
+}
+
 section_start
 section_upgrade
 section_restore
 section_daily
 section_failed_retry
 section_downgrade
+section_partial_restore
 # -- sections added by later tasks go above this line --
 finish
