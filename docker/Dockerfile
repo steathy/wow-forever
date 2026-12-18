@@ -37,6 +37,9 @@ RUN set -eu; \
     test -n "$cols"; \
     { echo "# migration $n ($(basename "$f"))"; echo "$cols"; } > /opt/trinitycore/bot-required.txt; \
     cat /opt/trinitycore/bot-required.txt
+# Upstream installs a default bnetserver certificate and private key; the stack uses its own (/certs), so the image
+# ships neither (removed here, before the runtime stage copies /opt/trinitycore, so no published layer has them).
+RUN rm -f /opt/trinitycore/bin/bnetserver.cert.pem /opt/trinitycore/bin/bnetserver.key.pem
 
 ############################ database release ############################
 FROM ubuntu:${UBUNTU_VERSION} AS tdb

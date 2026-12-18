@@ -23,6 +23,8 @@ done
 assert_ok "TDB world file $world" inimg "test -s /opt/trinitycore/bin/$world"
 assert_ok "TDB hotfixes file $hotfixes" inimg "test -s /opt/trinitycore/bin/$hotfixes"
 assert_ok "client-builds.txt lists builds" inimg 'grep -qE "^[0-9]+$" /opt/trinitycore/client-builds.txt'
+assert_eq "no default bnetserver key or certificate" absent \
+  "$(inimg 'test -e /opt/trinitycore/bin/bnetserver.key.pem || test -e /opt/trinitycore/bin/bnetserver.cert.pem || echo absent')"
 assert_ok "bot-required.txt lists columns" inimg 'grep -qvE "^(#|$)" /opt/trinitycore/bot-required.txt'
 assert_ok "ForeverBots add-on present" inimg 'test -n "$(ls -A /opt/trinitycore/addons)"'
 assert_eq "runs as 99:100" "99:100" "$(inimg 'echo "$(id -u):$(id -g)"')"
