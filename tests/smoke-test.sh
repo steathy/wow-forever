@@ -1,0 +1,39 @@
+#!/bin/bash
+# Image smoke test (design §9.2 step 2) and the shared-volume permission test (§13 Volume test).
+# Usage: tests/smoke-test.sh <image> <tdb-world-file> <tdb-hotfixes-file>
+# shellcheck disable=SC2016  # the single-quoted commands run inside the image, where they expand
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=tests/lib.sh
+. "$here/lib.sh"
+image=${1:?usage: smoke-test.sh <image> <tdb-world-file> <tdb-hotfixes-file>}
+world=${2:?}; hotfixes=${3:?}
+inimg() { docker run --rm --entrypoint bash "$image" -c "$1"; }
+
+assert_ok "worldserver --version" inimg 'worldserver --version'
+assert_ok "bnetserver --version" inimg 'bnetserver --version'
+assert_eq "no missing shared libraries" "" "$(inimg 'ldd /opt/trinitycore/bin/* 2>/dev/null | grep "not found" || true')"
+for t in mapextractor vmap4extractor vmap4assembler mmaps_generator; do
+  assert_ok "$t present" inimg "test -x /opt/trinitycore/bin/$t"
+done
+assert_ok "TDB world file $world" inimg "test -s /opt/trinitycore/bin/$world"
+assert_ok "TDB hotfixes file $hotfixes" inimg "test -s /opt/trinitycore/bin/$hotfixes"
+assert_ok "client-builds.txt lists builds" inimg 'grep -qE "^[0-9]+$" /opt/trinitycore/client-builds.txt'
+assert_ok "bot-required.txt lists columns" inimg 'grep -qvE "^(#|$)" /opt/trinitycore/bot-required.txt'
+assert_ok "ForeverBots add-on present" inimg 'test -n "$(ls -A /opt/trinitycore/addons)"'
+assert_eq "runs as 99:100" "99:100" "$(inimg 'echo "$(id -u):$(id -g)"')"
+assert_eq "/shared/ready owned by 99:100" "99:100" "$(inimg 'stat -c %u:%g /shared/ready')"
+assert_eq "auth custom SQL folder writable by 99" yes "$(inimg 'test -w /src/TrinityCore/sql/custom/auth && echo yes')"
+assert_eq "version command" "$(inimg 'echo "$FOREVER_VERSION"')" "$(docker run --rm "$image" version)"
+
+vol=fc-smoke-$$
+docker volume create "$vol" >/dev/null
+assert_ok "rw mount: create both token files" docker run --rm -v "$vol:/shared" --entrypoint bash "$image" \
+  -c 'echo a > /shared/ready/world-start-id && echo a > /shared/ready/world-ready'
+assert_ok "rw mount: replace both token files" docker run --rm -v "$vol:/shared" --entrypoint bash "$image" \
+  -c 'echo b > /shared/ready/world-start-id.tmp && mv -f /shared/ready/world-start-id.tmp /shared/ready/world-start-id && rm -f /shared/ready/world-ready'
+assert_eq "ro mount: can read" b "$(docker run --rm -v "$vol:/shared:ro" --entrypoint cat "$image" /shared/ready/world-start-id)"
+assert_exit "ro mount: cannot write" 1 docker run --rm -v "$vol:/shared:ro" --entrypoint bash "$image" \
+  -c 'echo x > /shared/ready/world-ready'
+docker volume rm "$vol" >/dev/null
+finish

@@ -22,6 +22,9 @@ case "$cmd" in
   version)
     echo "$FOREVER_VERSION"
     ;;
+  extract)
+    exec "$FOREVER_HOME/extract.sh" "$@"
+    ;;
   # -- commands added by later tasks go above this line --
   *)
     exec "$cmd" "$@"
