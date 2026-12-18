@@ -1,13 +1,23 @@
 #!/bin/bash
 # Daily backups (design §7.1 backup-daemon, §10.2). Sourced after common, db and gate.
 
-# next_run_in: seconds until the next BACKUP_TIME (local time of TZ)
+# next_run_in [now]: seconds from <now> (epoch seconds, default the current time) until the next BACKUP_TIME of the
+# local time zone (TZ) strictly after it, at least 60. A day on which BACKUP_TIME does not exist (the DST gap, which
+# GNU date rejects) is skipped. Days are stepped from noon, which every day has, so a 23- or 25-hour day neither
+# skips nor repeats a date, and a time that exists twice (the fall-back hour) is run once.
 next_run_in() {
-  local now target
-  now=$(date +%s)
-  target=$(date -d "today $BACKUP_TIME" +%s)
-  [ "$target" -le "$now" ] && target=$(date -d "tomorrow $BACKUP_TIME" +%s)
-  echo $((target - now))
+  local now=${1:-} noon n day target
+  [ -n "$now" ] || now=$(date +%s)
+  noon=$(date -d "$(date -d "@$now" +%F) 12:00" +%s)
+  for n in 0 1 2 3; do
+    day=$(date -d "@$((noon + n * 86400))" +%F)
+    target=$(date -d "$day $BACKUP_TIME" +%s 2>/dev/null) || continue
+    if [ "$target" -gt "$now" ]; then
+      if [ $((target - now)) -lt 60 ]; then echo 60; else echo $((target - now)); fi
+      return 0
+    fi
+  done
+  echo 86400   # unreachable for a valid HH:MM: no day lacks it twice in a row
 }
 
 prune_daily() {
@@ -49,7 +59,7 @@ backup_daemon() {
   trap 'exit 0' TERM INT
   log "daily backups at $BACKUP_TIME ($(date +%Z)), kept $BACKUP_KEEP_DAYS days, in $BACKUP_DIR/daily"
   while true; do
-    sleep "$(next_run_in)" & wait $!
+    sleep "$(next_run_in "$(date +%s)")" & wait $!
     daily_backup
     sleep 61 & wait $!
   done

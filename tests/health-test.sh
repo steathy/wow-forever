@@ -1,5 +1,6 @@
 #!/bin/bash
-# Health probe, login gate and backup-daemon gating (design §13 Health test). Runs the scripts on this host.
+# Health probe, login gate, backup-daemon gating, the backup schedule across DST changes and daily pruning
+# (design §13 Health test). Runs the scripts on this host.
 # Needs docker (for MySQL), the mysql/mysqldump clients and python3.
 # shellcheck disable=SC2317  # helpers run through trap and the assert_* wrappers
 set -uo pipefail
@@ -100,4 +101,43 @@ assert_ok "backup-now prints the archive it wrote" test -f "$out"
 unlisten
 assert_exit "backup-now with the gate closed and an older archive present exits 1" 1 ep backup-now
 assert_eq "the older archive is still the only one" 1 "$(daily_count)"
+
+# backup schedule: the next valid local BACKUP_TIME strictly after "now", at least 60 s away. Europe/Berlin in 2027
+# springs forward on 28 March (02:00 -> 03:00: that day has no 02:30) and falls back on 31 October (03:00 -> 02:00:
+# that day has 02:30 twice). Moments are written with explicit UTC offsets, so the expectations need no time zone.
+at() { date -d "$1" +%s; }
+# next_in <TZ> <HH:MM> <moment>: next_run_in's answer at <moment>
+next_in() {
+  TZ=$1 BACKUP_TIME=$2 bash -c '. "$1/docker/lib/common.sh"; . "$1/docker/lib/backup.sh"; next_run_in "$2"' _ "$repo" "$(at "$3")"
+}
+tz=Europe/Berlin
+assert_eq "schedule: 02:30, the day before the gap, after its run: the day after the gap" \
+  $(( $(at "2027-03-29 02:30 +0200") - $(at "2027-03-27 03:00 +0100") )) "$(next_in $tz 02:30 "2027-03-27 03:00 +0100")"
+assert_eq "schedule: 02:30 on the gap day: the next day" \
+  $(( $(at "2027-03-29 02:30 +0200") - $(at "2027-03-28 01:00 +0100") )) "$(next_in $tz 02:30 "2027-03-28 01:00 +0100")"
+assert_eq "schedule: 04:30 on the gap day: that day, 2.5 real hours after 01:00" \
+  9000 "$(next_in $tz 04:30 "2027-03-28 01:00 +0100")"
+assert_eq "schedule: 04:30 on a normal day" 5400 "$(next_in $tz 04:30 "2027-06-15 03:00 +0200")"
+assert_eq "schedule: exactly at BACKUP_TIME: the next day, never 0" 86400 "$(next_in $tz 04:30 "2027-06-15 04:30 +0200")"
+assert_eq "schedule: 30 s before BACKUP_TIME: at least 60" 60 "$(next_in $tz 04:30 "2027-06-15 04:29:30 +0200")"
+assert_eq "schedule: 04:30 on the fall-back day, 5.5 real hours after midnight" \
+  19800 "$(next_in $tz 04:30 "2027-10-31 00:00 +0200")"
+fb=$(next_in $tz 02:30 "2027-10-31 00:00 +0200")
+assert_ok "schedule: 02:30 on the fall-back day is one of its two 02:30s" grep -qxE '9000|12600' <<<"$fb"
+after=$(( $(at "2027-10-31 00:00 +0200") + fb + 61 ))
+assert_eq "schedule: after that run, the next is the next day (the repeated hour runs once)" \
+  $(( $(at "2027-11-01 02:30 +0100") - after )) "$(next_in $tz 02:30 "@$after")"
+
+# daily pruning: archives at least BACKUP_KEEP_DAYS days old go; younger ones and any other file stay
+pd=$work/prune; mkdir -p "$pd/daily"; now=$(date +%s)
+touch -d "@$((now - 6 * 86400 - 82800))" "$pd/daily/daily-v0.0.1-aaaaaaa-young.sql.gz"
+touch -d "@$((now - 7 * 86400 - 3600))" "$pd/daily/daily-v0.0.1-aaaaaaa-old.sql.gz"
+touch "$pd/daily/daily-v0.0.1-aaaaaaa-new.sql.gz"
+touch -d "@$((now - 30 * 86400))" "$pd/daily/daily-v0.0.1-aaaaaaa-old.sql.gz.partial" "$pd/daily/notes.txt"
+BACKUP_DIR=$pd BACKUP_KEEP_DAYS=7 bash -c '. "$1/docker/lib/common.sh"; . "$1/docker/lib/backup.sh"; prune_daily' _ "$repo"
+assert_ok "prune: 6 days 23 hours old is kept" test -e "$pd/daily/daily-v0.0.1-aaaaaaa-young.sql.gz"
+assert_ok "prune: 7 days 1 hour old is deleted" test ! -e "$pd/daily/daily-v0.0.1-aaaaaaa-old.sql.gz"
+assert_ok "prune: today's is kept" test -e "$pd/daily/daily-v0.0.1-aaaaaaa-new.sql.gz"
+assert_ok "prune: a .partial file is left alone" test -e "$pd/daily/daily-v0.0.1-aaaaaaa-old.sql.gz.partial"
+assert_ok "prune: other files are left alone" test -e "$pd/daily/notes.txt"
 finish
