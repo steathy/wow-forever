@@ -215,7 +215,7 @@ db_object_counts() {
     | tr '\t' ' '
 }
 
-# restore_archive <archive>: design ¡ì10.3. Every check runs before the first DROP.
+# restore_archive <archive>: design Â§10.3. Every check runs before the first DROP.
 restore_archive() {
   local file=$1 kind expected av s want got
   [ "${CONFIRM_RESTORE:-}" = yes ] || die 1 "restore replaces databases: run it with CONFIRM_RESTORE=yes"
