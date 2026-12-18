@@ -1,0 +1,124 @@
+# WoW Forever (ForeverCore) server: MySQL, worldserver, bnetserver and daily backups (design §8).
+# Every site value comes from .env next to this file (see .env.example). Image: bluerocky/forevercore.
+name: forever
+
+x-forever-env: &forever-env
+  TZ: ${TZ:-Etc/UTC}
+  DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+  SERVER_ADDRESS: ${SERVER_ADDRESS:?set SERVER_ADDRESS in .env}
+  REALM_NAME: ${REALM_NAME:-Forever}
+  WORLD_PORT: ${WORLD_PORT:-8095}
+  PLAYERBOT_ENABLE: ${PLAYERBOT_ENABLE:-1}
+  PLAYERBOT_WORLD_ENABLE: ${PLAYERBOT_WORLD_ENABLE:-0}
+  MMAP_PATHFINDING: ${MMAP_PATHFINDING:-1}
+  CLIENT_BUILD: ${CLIENT_BUILD:-}
+  PRE_UPDATE_KEEP: ${PRE_UPDATE_KEEP:-5}
+  FOREVER_SKIP_BACKUP: ${FOREVER_SKIP_BACKUP:-0}
+  BACKUP_TIME: ${BACKUP_TIME:-04:30}
+  BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-7}
+
+x-forever: &forever
+  image: bluerocky/forevercore:${FOREVER_TAG:-latest}
+  restart: unless-stopped
+  environment: *forever-env
+
+services:
+  database:
+    image: mysql:8.4
+    container_name: ${CONTAINER_PREFIX:-forever}-db
+    restart: unless-stopped
+    stop_grace_period: 2m
+    command:
+      - --max-allowed-packet=1G
+      - --skip-log-bin
+      - --innodb-buffer-pool-size=${MYSQL_BUFFER_POOL:-1G}
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      TZ: ${TZ:-Etc/UTC}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
+    volumes:
+      - forever-database:/var/lib/mysql
+    healthcheck:
+      # Authenticated SELECT 1 over TCP: fails while the first-initialisation server runs without networking.
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysql --protocol=TCP -h 127.0.0.1 -uroot -N -e 'SELECT 1' >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 120s
+
+  db-init:
+    <<: *forever
+    container_name: ${CONTAINER_PREFIX:-forever}-db-init
+    restart: "no"
+    command: ["db-init"]
+    environment:
+      <<: *forever-env
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
+    depends_on:
+      database:
+        condition: service_healthy
+
+  worldserver:
+    <<: *forever
+    container_name: ${CONTAINER_PREFIX:-forever}-worldserver
+    command: ["worldserver"]
+    stdin_open: true
+    tty: true
+    stop_grace_period: 2m
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    ports:
+      - "${SERVER_ADDRESS}:${WORLD_PORT:-8095}:${WORLD_PORT:-8095}"
+    volumes:
+      - ${APPDATA:?set APPDATA in .env}/data:/opt/trinitycore/data:ro
+      - ${APPDATA}/logs:/opt/trinitycore/logs
+      - ${APPDATA}/backups:/backups
+      - ${APPDATA}/overrides:/overrides:ro
+      - forever-run:/shared
+    healthcheck:
+      test: ["CMD", "/opt/forever/lib/health.sh"]
+      interval: 30s
+      timeout: 25s
+      retries: 3
+      start_period: 60m
+
+  bnetserver:
+    <<: *forever
+    container_name: ${CONTAINER_PREFIX:-forever}-bnetserver
+    command: ["bnetserver"]
+    depends_on:
+      worldserver:
+        condition: service_healthy
+    ports:
+      - "${SERVER_ADDRESS}:1119:1119"
+      - "${SERVER_ADDRESS}:8081:8081"
+    extra_hosts:
+      - "trinity.actual.battle.net:${SERVER_ADDRESS}"
+    volumes:
+      - ${APPDATA}/certs:/certs:ro
+      - ${APPDATA}/logs:/opt/trinitycore/logs
+      - ${APPDATA}/overrides:/overrides:ro
+      - forever-run:/shared:ro
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/1119' && timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8081'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  backup:
+    <<: *forever
+    container_name: ${CONTAINER_PREFIX:-forever}-backup
+    command: ["backup-daemon"]
+    depends_on:
+      worldserver:
+        condition: service_healthy
+    volumes:
+      - ${APPDATA}/backups:/backups
+      - forever-run:/shared:ro
+
+volumes:
+  forever-database:
+  forever-run:
