@@ -7,6 +7,12 @@ FOREVER_HOME=${FOREVER_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 . "$FOREVER_HOME/lib/common.sh"
 # shellcheck source=docker/lib/config.sh
 . "$FOREVER_HOME/lib/config.sh"
+# shellcheck source=docker/lib/db.sh
+. "$FOREVER_HOME/lib/db.sh"
+# shellcheck source=docker/lib/realm.sh
+. "$FOREVER_HOME/lib/realm.sh"
+# shellcheck source=docker/lib/start.sh
+. "$FOREVER_HOME/lib/start.sh"
 # -- libraries added by later tasks go above this line --
 
 cmd=${1:-worldserver}
@@ -24,6 +30,32 @@ case "$cmd" in
     ;;
   extract)
     exec "$FOREVER_HOME/extract.sh" "$@"
+    ;;
+  db-init)
+    db_init
+    ;;
+  db-prepare)
+    start_sequence 0
+    ;;
+  db-update-only)
+    require_safe_password
+    gen_worldserver
+    wait_for 300 q_app "SELECT 1" || die 1 "the database is not reachable as $DB_USER within 5 minutes"
+    cd "$TC_ROOT/bin" || die 1 "missing $TC_ROOT/bin"
+    exec "$TC_ROOT/bin/worldserver" "${WS_ARGS[@]}" -u
+    ;;
+  worldserver)
+    start_sequence 1
+    rm -f "$LOGS_DIR/Server.log"
+    exec "$TC_ROOT/bin/worldserver" "${WS_ARGS[@]}"
+    ;;
+  call)
+    fn=${1:-}
+    [ $# -gt 0 ] && shift
+    case " $CALLABLE " in
+      *" $fn "*) require_safe_password; "$fn" "$@" ;;
+      *) die 1 "call: '$fn' is not callable" ;;
+    esac
     ;;
   # -- commands added by later tasks go above this line --
   *)

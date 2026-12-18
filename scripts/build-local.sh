@@ -23,5 +23,6 @@ docker buildx build --load -f docker/Dockerfile -t "$image" \
   --build-arg CLIENT_BUILDS="$CLIENT_BUILDS" --build-arg BUILD_JOBS="${BUILD_JOBS:-20}" .
 tests/smoke-test.sh "$image" "$TDB_WORLD_FILE" "$TDB_HOTFIXES_FILE"
 tests/config-test.sh --image "$image"
+[ "${SKIP_DB_TEST:-0}" = 1 ] || tests/db-test.sh "$image"
 # -- image tests added by later tasks go above this line --
 echo "build-local: built and tested $image"
