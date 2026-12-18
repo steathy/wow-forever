@@ -2,7 +2,7 @@
 # The worldserver start sequence (design §7.2). Sourced after common, config, db and realm.
 # Functions the `call` command may run (tests and operators).
 # shellcheck disable=SC2034  # read by entrypoint.sh
-CALLABLE="dump_schemas archive_schemas commit_pending invalidate_readiness state_dump"
+CALLABLE="dump_schemas archive_schemas commit_pending invalidate_readiness state_dump daily_backup"
 
 # step 0: a new start id, no ready token, no Server.log from an earlier start (design §7.4)
 invalidate_readiness() {
