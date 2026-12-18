@@ -1,40 +1,39 @@
 <#
 .SYNOPSIS
-  Checks that this PC can reach the WoW Forever server: name resolution of trinity.actual.battle.net, TLS on 1119
-  and 8081 with the certificate verified for that name, and TCP on the world port.
+  Checks that this PC can use the WoW Forever server: TLS on 1119 and 8081 with the certificate verified for
+  trinity.actual.battle.net, TCP on the world port, and that the name resolves to 127.0.0.1 (as client\play.ps1 needs).
 .EXAMPLE
-  .\check-server.ps1
+  .\check-server.ps1 -Server 192.0.2.10
 #>
-param([int]$WorldPort = 8095)
+param(
+  [Parameter(Mandatory = $true)][string]$Server,
+  [int]$WorldPort = 8095
+)
 $name = 'trinity.actual.battle.net'
 $ok = $true
-try {
-  $ip = (Resolve-DnsName -Name $name -Type A -ErrorAction Stop | Where-Object { $_.Type -eq 'A' } | Select-Object -First 1).IPAddress
-} catch {
-  "DNS  $name does not resolve: add a Local DNS record in Pi-hole (or a hosts entry) pointing at the server."
-  exit 1
+$ips = @(try { [System.Net.Dns]::GetHostAddresses($name) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.IPAddressToString } } catch { })
+if ($ips -contains '127.0.0.1') {
+  "NAME $name -> 127.0.0.1 (as play.ps1 needs)"
+} else {
+  "NAME $name -> $(if ($ips) { $ips -join ', ' } else { 'does not resolve' }): play.ps1 needs 127.0.0.1 (as administrator, add '127.0.0.1 $name' to the hosts file, or use a Pi-hole record)"
+  $ok = $false
 }
-$hostsFile = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
-$inHosts = Select-String -Path $hostsFile -Pattern ('^\s*[0-9.]+\s+' + [regex]::Escape($name) + '(\s|$)') -Quiet
-$source = 'DNS'
-if ($inHosts) { $source = 'hosts file' }
-"DNS  $name -> $ip (from the $source)"
 foreach ($port in 1119, 8081) {
   $client = New-Object System.Net.Sockets.TcpClient
   try {
-    $client.Connect($ip, $port)
+    $client.Connect($Server, $port)
     $ssl = New-Object System.Net.Security.SslStream($client.GetStream(), $false)
     $ssl.AuthenticateAsClient($name)   # default validation: trusted chain and matching name
-    "TLS  ${ip}:$port certificate OK for $name (issuer: $($ssl.RemoteCertificate.Issuer))"
+    "TLS  ${Server}:$port certificate OK for $name (issuer: $($ssl.RemoteCertificate.Issuer))"
   } catch {
     $msg = $_.Exception.Message
     if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
-    "TLS  ${ip}:$port FAILED: $msg"
+    "TLS  ${Server}:$port FAILED: $msg"
     $ok = $false
   } finally {
     $client.Dispose()
   }
 }
-$t = Test-NetConnection -ComputerName $ip -Port $WorldPort -WarningAction SilentlyContinue
-if ($t.TcpTestSucceeded) { "TCP  ${ip}:$WorldPort open" } else { "TCP  ${ip}:$WorldPort closed"; $ok = $false }
+$t = Test-NetConnection -ComputerName $Server -Port $WorldPort -WarningAction SilentlyContinue
+if ($t.TcpTestSucceeded) { "TCP  ${Server}:$WorldPort open" } else { "TCP  ${Server}:$WorldPort closed"; $ok = $false }
 if ($ok) { "All checks passed."; exit 0 } else { exit 1 }
