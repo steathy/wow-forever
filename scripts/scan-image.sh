@@ -1,6 +1,8 @@
 #!/bin/bash
 # Pre-publish image scan (design §13 Image scan). Usage: scripts/scan-image.sh <image> [patterns-file]
 # Exit codes: 0 clean, 1 findings, 2 the scan itself failed (nothing may be published).
+# An image that carries attestation (or any other non-image) manifests is a finding: they would be pushed unscanned.
+# Needs docker, curl and jq.
 # Private site patterns come from the file argument, else $SCAN_PRIVATE_PATTERNS, else
 # ~/.config/wow-forever/private-patterns. Output names files, line numbers and pattern numbers, never a matched text.
 set -uo pipefail
@@ -30,6 +32,31 @@ while IFS= read -r p; do
   grep -qE -e "$p" /dev/null
   [ $? -le 1 ] || broken "the pattern list holds an invalid regular expression"
 done < "$patterns"
+findings=0
+
+# (m) manifests that docker push publishes with the image but this scan does not read (provenance and SBOM
+# attestations). Only the containerd image store keeps them; the Engine API lists them with ?manifests=1. A store
+# without a manifest list (the classic one) has nothing else to push. Prints kinds and digests, never their content.
+store=$(docker info --format '{{json .DriverStatus}}') || broken "docker info failed"
+endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}') || broken "cannot read the Docker endpoint"
+[[ "$endpoint" == unix://* ]] || broken "the Docker endpoint is not a local socket: cannot list the image's manifests"
+iid=$(docker image inspect --format '{{.Id}}' "$image") || broken "docker image inspect failed"
+[[ "$iid" =~ ^sha256:[0-9a-f]{64}$ ]] || broken "unexpected image ID"
+curl -fsS --unix-socket "${endpoint#unix://}" "http://localhost/images/$iid/json?manifests=1" \
+  > "$work/manifests.json" 2> "$work/manifests.err" \
+  || { head -n 3 "$work/manifests.err" >&2; broken "the Engine API did not list the image's manifests"; }
+jq -r 'if .Manifests == null then "none" else (.Manifests[] | [(.Kind // "unknown"), (.ID // "unknown")] | @tsv) end' \
+  "$work/manifests.json" > "$work/manifests.txt" 2>/dev/null || broken "cannot read the image's manifest list"
+if [ "$(cat "$work/manifests.txt")" = none ]; then
+  case $store in *io.containerd.snapshotter*) broken "the containerd image store returned no manifest list" ;; esac
+else
+  grep -q $'^image\t' "$work/manifests.txt" || broken "the manifest list holds no image manifest"
+  while IFS=$'\t' read -r kind digest; do
+    [ "$kind" = image ] && continue
+    echo "scan: the image carries $kind manifests that the scan does not cover ($digest)"
+    findings=1
+  done < "$work/manifests.txt"
+fi
 
 # The image's filesystem and metadata: every step must succeed
 cid=$(docker create "$image") || broken "cannot create a container from $image"
@@ -43,7 +70,6 @@ for required in opt/forever/entrypoint.sh opt/forever/lib/common.sh opt/trinityc
                 opt/trinitycore/client-builds.txt opt/trinitycore/bot-required.txt; do
   [ -s "$scan/fs/$required" ] || broken "the exported filesystem lacks /$required"
 done
-findings=0
 
 # (a1) credentials anywhere
 gl_args=(dir /scan --no-banner --redact -v --exit-code 3 --gitleaks-ignore-path /ignore)

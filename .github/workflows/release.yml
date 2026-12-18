@@ -76,10 +76,15 @@ jobs:
       - name: Build
         if: steps.exists.outputs.exists == 'false'
         uses: docker/build-push-action@v6
+        env:
+          # no git details in the build, and no attestations: the scan cannot read them (scripts/scan-image.sh)
+          BUILDX_GIT_INFO: "0"
         with:
           context: .
           file: docker/Dockerfile
           load: true
+          provenance: false
+          sbom: false
           tags: ${{ env.IMAGE_REPO }}:${{ steps.resolve.outputs.FOREVER_VERSION }}
           cache-from: type=gha
           cache-to: type=gha,mode=min

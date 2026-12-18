@@ -16,7 +16,9 @@ while IFS='=' read -r k v; do [ -n "$k" ] && printf -v "$k" '%s' "$v"; done <<<"
 [ "${FOREVER_DEV:-0}" = 1 ] && FOREVER_VERSION="${FOREVER_VERSION}-dev"
 image="bluerocky/forevercore:$FOREVER_VERSION"
 echo "build-local: building $image"
-docker buildx build --load -f docker/Dockerfile -t "$image" \
+# No provenance or SBOM attestation: the scan cannot read them, docker push would publish them, and buildx would
+# record the git remote in the provenance (BUILDX_GIT_INFO=0 keeps the git details out of the build altogether)
+BUILDX_GIT_INFO=0 docker buildx build --load --provenance=false --sbom=false -f docker/Dockerfile -t "$image" \
   --build-arg FOREVER_REF="$FOREVER_REF" --build-arg FOREVER_VERSION="$FOREVER_VERSION" --build-arg OUR_SHA="$OUR_SHA" \
   --build-arg TDB_URL="$TDB_URL" --build-arg TDB_SHA256="$TDB_SHA256" \
   --build-arg TDB_WORLD_FILE="$TDB_WORLD_FILE" --build-arg TDB_HOTFIXES_FILE="$TDB_HOTFIXES_FILE" \
