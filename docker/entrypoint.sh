@@ -57,6 +57,11 @@ case "$cmd" in
       *) die 1 "call: '$fn' is not callable" ;;
     esac
     ;;
+  restore)
+    [ $# -eq 1 ] || die 1 "usage: restore <archive>"
+    require_safe_password
+    restore_archive "$1"
+    ;;
   # -- commands added by later tasks go above this line --
   *)
     exec "$cmd" "$@"

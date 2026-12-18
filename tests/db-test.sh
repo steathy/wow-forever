@@ -122,7 +122,76 @@ section_upgrade() {
   rootq "INSERT INTO forever_deploy.state VALUES ('playerbot_seeded', '1')"
 }
 
+section_restore() {
+  local f
+  rootq "DROP TABLE IF EXISTS characters.zz_marker"
+  assert_ok "full dump of the six schemas" fc "$B" call dump_schemas /backups/pre-update/pre-update-round-trip.sql.gz \
+    auth characters playerbot world hotfixes forever_deploy
+  rootq "CREATE TABLE characters.zz_marker (v INT)"
+  FC_ENV=CONFIRM_RESTORE=yes assert_ok "restore of the full archive" fc "$B" restore /backups/pre-update/pre-update-round-trip.sql.gz
+  assert_eq "restore reverted the modification" 0 "$(marker)"
+  assert_eq "restored routines and BEFORE triggers match the seed" "$BASE_ROUTINES $BASE_BEFORE" "$(counts)"
+  assert_eq "restore prints the .env lines" "FOREVER_TAG=$B" \
+    "$(FC_ENV=CONFIRM_RESTORE=yes fc "$B" restore /backups/pre-update/pre-update-round-trip.sql.gz 2>/dev/null | grep '^FOREVER_TAG=')"
+
+  rootq "CREATE TABLE characters.zz_marker (v INT)"
+  # shellcheck disable=SC2016  # runs inside the image, where the expansions happen
+  inbk 'cd /backups/pre-update && head -c $(( $(stat -c %s pre-update-round-trip.sql.gz) / 2 )) pre-update-round-trip.sql.gz > pre-update-truncated.sql.gz && zcat pre-update-round-trip.sql.gz | sed "\$d" | gzip > pre-update-nofooter.sql.gz'
+  assert_ok "five-schema dump" fc "$B" call dump_schemas /backups/pre-update/pre-update-five.sql.gz \
+    auth characters playerbot world hotfixes
+  for f in truncated nofooter five; do
+    FC_ENV=CONFIRM_RESTORE=yes assert_fails "restore refuses the $f archive" fc "$B" restore "/backups/pre-update/pre-update-$f.sql.gz"
+    assert_eq "nothing dropped ($f)" 1 "$(marker)"
+  done
+  assert_fails "restore without CONFIRM_RESTORE" fc "$B" restore /backups/pre-update/pre-update-round-trip.sql.gz
+  assert_eq "nothing dropped without confirmation" 1 "$(marker)"
+}
+
+section_daily() {
+  rootq "DROP TABLE IF EXISTS characters.zz_marker"
+  assert_ok "daily dump at B" fc "$B" call dump_schemas "/backups/daily/daily-$B-1.sql.gz" auth characters playerbot forever_deploy
+  rootq "CREATE TABLE characters.zz_marker (v INT)"
+  rootq "UPDATE forever_deploy.state SET v = '$C' WHERE k = 'deployed_version'"
+  FC_ENV=CONFIRM_RESTORE=yes assert_fails "daily archive from another version is refused" fc "$B" restore "/backups/daily/daily-$B-1.sql.gz"
+  assert_eq "refusal left the schemas alone" 1 "$(marker)"
+  assert_eq "refusal left the state alone" "$C" "$(st deployed_version)"
+  rootq "UPDATE forever_deploy.state SET v = '$B' WHERE k = 'deployed_version'"
+  FC_ENV=CONFIRM_RESTORE=yes assert_ok "daily archive at the same version restores" fc "$B" restore "/backups/daily/daily-$B-1.sql.gz"
+  assert_eq "daily restore reverted the modification" 0 "$(marker)"
+  assert_eq "daily restore keeps routines and triggers" "$BASE_ROUTINES $BASE_BEFORE" "$(counts)"
+}
+
+# Review round 4, finding 1: a failed retry must not let an older daily archive mix versions.
+section_failed_retry() {
+  local ab rc n
+  ab=$(pre_list | grep "^pre-update-$A-to-$B-" | head -n 1)
+  assert_ok "A->B archive found" test -n "$ab"
+  FC_ENV=CONFIRM_RESTORE=yes assert_ok "roll back to A" fc "$A" restore "/backups/pre-update/$ab"
+  assert_eq "rolled back: deployed A" "$A" "$(st deployed_version)"
+  assert_eq "rolled back: nothing pending" "" "$(st pending_version)"
+  rootq "REVOKE INSERT, DELETE ON auth.* FROM 'trinity'@'%'"
+  FC_ENV=CLIENT_BUILD=99999 fc "$B" db-prepare >/dev/null 2>&1
+  rc=$?
+  rootq "GRANT INSERT, DELETE ON auth.* TO 'trinity'@'%'"
+  assert_ok "retry of B with a failing migration fails" test "$rc" -ne 0
+  assert_eq "failed retry: deployed still A" "$A" "$(st deployed_version)"
+  assert_eq "failed retry: pending B" "$B" "$(st pending_version)"
+  rootq "CREATE TABLE characters.zz_marker (v INT)"
+  FC_ENV=CONFIRM_RESTORE=yes assert_fails "daily archive of B refused while B is pending" fc "$B" restore "/backups/daily/daily-$B-1.sql.gz"
+  assert_eq "pending refusal left the schemas alone" 1 "$(marker)"
+  n=$(pre_list | wc -l)
+  FC_ENV=CLIENT_BUILD=99999 assert_ok "second retry of B succeeds" fc "$B" db-prepare
+  assert_eq "second retry took no new dump" "$n" "$(pre_list | wc -l)"
+  assert_exit "C while B is pending exits 3" 3 fc "$C" db-prepare
+  assert_ok "health commit as B" fc "$B" call commit_pending
+  assert_eq "committed: deployed B" "$B" "$(st deployed_version)"
+  FC_ENV=CONFIRM_RESTORE=yes assert_ok "daily archive of B restores after the commit" fc "$B" restore "/backups/daily/daily-$B-1.sql.gz"
+}
+
 section_start
 section_upgrade
+section_restore
+section_daily
+section_failed_retry
 # -- sections added by later tasks go above this line --
 finish

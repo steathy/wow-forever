@@ -190,3 +190,68 @@ bot_columns_present() {
     [ "$n" = 1 ] || return 1
   done < "$TC_ROOT/bot-required.txt"
 }
+
+# archive_state_value <archive> <key>: a forever_deploy.state value saved in an archive
+archive_state_value() {
+  zcat -- "$1" | grep -o "('$2','[^']*')" | sed -n -E "1s/^\('$2','([^']*)'\)\$/\1/p"
+}
+
+# archive_object_counts <archive>: "<routines> <triggers> <before-triggers>" defined in an archive
+archive_object_counts() {
+  zcat -- "$1" | awk '
+    /CREATE/ && /(PROCEDURE|FUNCTION) `/ { r++ }
+    /CREATE/ && /TRIGGER `/ { t++; if ($0 ~ /TRIGGER `[^`]+` BEFORE /) b++ }
+    END { print r + 0, t + 0, b + 0 }'
+}
+
+# db_object_counts <schema>...: the same counts in the database
+db_object_counts() {
+  local list
+  list=$(printf "'%s'," "$@")
+  list=${list%,}
+  q_app "SELECT (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA IN ($list)),
+                (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA IN ($list)),
+                (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA IN ($list) AND ACTION_TIMING = 'BEFORE')" \
+    | tr '\t' ' '
+}
+
+# restore_archive <archive>: design ¡ì10.3. Every check runs before the first DROP.
+restore_archive() {
+  local file=$1 kind expected av s want got
+  [ "${CONFIRM_RESTORE:-}" = yes ] || die 1 "restore replaces databases: run it with CONFIRM_RESTORE=yes"
+  [ -f "$file" ] || die 1 "no such archive: $file"
+  case "$(basename "$file")" in
+    pre-update-*) kind=pre-update; expected=$PRE_UPDATE_SCHEMAS ;;
+    daily-*) kind=daily; expected=$DAILY_SCHEMAS ;;
+    *) die 1 "the archive name must start with pre-update- or daily-" ;;
+  esac
+  log "checking $file"
+  gzip -t -- "$file" 2>/dev/null || die 1 "the archive is corrupt (gzip -t failed); nothing was changed"
+  [ "$(zcat -- "$file" | tail -n 1 | cut -c1-17)" = "-- Dump completed" ] \
+    || die 1 "the archive is incomplete (no '-- Dump completed' line); nothing was changed"
+  # shellcheck disable=SC2086
+  [ "$(archive_schemas "$file")" = "$(printf '%s\n' $expected | LC_ALL=C sort)" ] \
+    || die 1 "the archive does not hold exactly the $kind schemas ($expected); nothing was changed"
+  if [ "$kind" = daily ]; then
+    av=$(archive_state_value "$file" deployed_version)
+    state_load
+    [ -n "$av" ] || die 1 "the daily archive records no deployed_version; nothing was changed"
+    if has pending_version; then
+      die 1 "an upgrade to ${STATE[pending_version]} is pending: finish it, or roll back with its pre-update archive first; nothing was changed"
+    fi
+    [ "$av" = "${STATE[deployed_version]:-}" ] \
+      || die 1 "the daily archive is from $av but the database is at ${STATE[deployed_version]:-unknown}: use a pre-update archive to change versions; nothing was changed"
+  fi
+  [ "$(q_app "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '$DB_USER' AND ID <> CONNECTION_ID()")" = 0 ] \
+    || die 1 "other connections are open: stop worldserver, bnetserver and backup first; nothing was changed"
+  log "restoring the $kind archive $(basename "$file")"
+  for s in $expected; do q_app "DROP DATABASE IF EXISTS \`$s\`" || die 1 "dropping $s failed: restore again before starting"; done
+  zcat -- "$file" | mysql_app || die 1 "the import failed: the databases are incomplete, restore again before starting"
+  want=$(archive_object_counts "$file")
+  # shellcheck disable=SC2086
+  got=$(db_object_counts $expected)
+  [ "$want" = "$got" ] || die 1 "restored routines/triggers ($got) differ from the archive ($want)"
+  state_load
+  log "restored. Set these two lines in .env, then Update Stack:"
+  printf 'FOREVER_TAG=%s\nCLIENT_BUILD=%s\n' "${STATE[deployed_version]:-}" "${STATE[client_build]:-}"
+}
