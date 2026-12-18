@@ -79,21 +79,22 @@ changes no game file.
    `All checks passed.`
 2. Check that it finds your client (nothing is started or written):
    `powershell -ExecutionPolicy Bypass -File client\play.ps1 -Client "<World of Warcraft folder>" -Server <SERVER_ADDRESS> -CheckOnly`
-   It prints the game (`…\_forever_\Wow.exe`), `Portal: trinity.actual.battle.net -> 127.0.0.1` and the relay.
+   It prints the game (`…\_forever_\Wow.exe`), `Portal: trinity.actual.battle.net -> 127.0.0.1`, the relay and the key.
 3. Start the game with the same command without `-CheckOnly`, and log in; keep the script's window open while you play
    (it ends when the game closes). If the first login fails (WOW51900319: the key arrived too late), log in again without
    closing the game. Add `-Windowed` (and e.g. `-WindowSize 1600x900`) to play in a window; `-Fullscreen` goes back.
 
 The script writes `WTF\ForeverLauncher.wtf` (a copy of your `Config.wtf` with the portal, and the display mode when
-asked) and starts the game with it; your own `Config.wtf` is not changed. `-Attach` does the relay and the key for a game that is already running.
+asked) and starts the game with it; your own `Config.wtf` is not changed. `-Attach` does the relay and the key for a
+game that is already running.
 
 Fallback: Karrz's launcher. From the latest release of
 [Karrz-playerbots-wow-forever](https://github.com/Karrz1/Karrz-playerbots-wow-forever/releases/latest), unpack
 `WoW-Forever-Friend-<version>.zip` into a folder of its own (not under `%TEMP%`: it refuses to run there) and start
 `WoWForeverLauncher.exe`. On its **Server** tab, **Add...** the server: address `SERVER_ADDRESS`, portal
-`trinity.actual.battle.net`, key and region group as offered. Press **PLAY** and allow its one prompt to point the portal at
-127.0.0.1 (it runs the same kind of relay and writes the key the same way). Do not run it and `play.ps1` at the same time: both listen on 127.0.0.1:1119
-and 8081.
+`trinity.actual.battle.net`, key and region group as offered. Press **PLAY** and allow its one prompt to point the
+portal at 127.0.0.1 (it runs the same kind of relay and writes the key the same way). Do not run it and `play.ps1` at
+the same time: both listen on 127.0.0.1:1119 and 8081.
 
 ## Updating
 

@@ -92,8 +92,10 @@ if ($portalIps -notcontains '127.0.0.1') {
   if ($CheckOnly) { Write-Warning $msg } else { throw $msg }
 }
 if ($CheckOnly) { Write-Host 'Check only: nothing started, nothing written.'; return }
-$running = Get-Process -Name Wow -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($Attach -and -not $running) { throw 'The game (Wow.exe) is not running.' }
+$games = @(Get-Process -Name Wow -ErrorAction SilentlyContinue)
+if ($Attach -and $games.Count -eq 0) { throw 'The game (Wow.exe) is not running.' }
+if ($Attach -and $games.Count -gt 1) { throw 'More than one Wow.exe is running: close the others first.' }
+$running = $games | Select-Object -First 1
 if (-not $Attach -and $running) { throw 'The game is already running: close it first, or use -Attach.' }
 
 # --- relay and key writer (C#) -----------------------------------------------------------------------------------------------------------
@@ -174,6 +176,7 @@ public static class ForeverKeys
 
     const uint Access = 0x0400 | 0x0010 | 0x0020 | 0x0008;   // query information, read, write, operation
     const int Records = 12, RecordSize = 40, TableSize = Records * RecordSize, Chunk = 8 << 20;
+    static byte[] buffer;   // one 8 MB buffer for every scan
 
     public static IntPtr Open(int pid) { return OpenProcess(Access, false, pid); }
     public static void Close(IntPtr h) { if (h != IntPtr.Zero) CloseHandle(h); }
@@ -201,7 +204,8 @@ public static class ForeverKeys
     public static List<long> Find(IntPtr h)
     {
         List<long> found = new List<long>();
-        byte[] buf = new byte[Chunk];
+        if (buffer == null) buffer = new byte[Chunk];
+        byte[] buf = buffer;
         MemInfo m;
         IntPtr infoSize = (IntPtr)Marshal.SizeOf(typeof(MemInfo));
         long address = 0;
@@ -282,39 +286,35 @@ try {
   if ($h -eq [IntPtr]::Zero) { throw 'Could not open the game process: run this script as the same Windows user as the game (not as administrator).' }
   Write-Host "Game running (process $($proc.Id)). Log in; keep this window open while you play: the login goes through it, and the server key is written when you press Log in."
 
-  $table = $null
+  $tables = @{}   # address -> $true: the key tables known in the game
   $nextScan = [DateTime]::MinValue
   $burstUntil = [DateTime]::MinValue
   $connections = 0
-  $severalSaid = $false
+  $writeFailSaid = $false
   while (-not $proc.HasExited) {
     Show-Relay
     if ([ForeverRelay]::Connections -ne $connections) {
       $connections = [ForeverRelay]::Connections
-      $burstUntil = (Get-Date).AddSeconds(20)   # a login started: look for the table without pause
-    }
-    if ($table) {
-      $state = [ForeverKeys]::State($h, $table, $RegionGroup, $key)
-      if ($state -eq 'invalid') { $table = $null; continue }
-      if ($state -eq 'original' -and [ForeverKeys]::Write($h, $table, $RegionGroup, $key)) { Write-Host 'The game rebuilt its key table: server key written again.' -ForegroundColor Yellow }
-      Start-Sleep -Milliseconds 500
-      continue
+      $burstUntil = (Get-Date).AddSeconds(20)   # a login started: look for key tables without pause
     }
     $burst = (Get-Date) -lt $burstUntil
-    if ($burst -or (Get-Date) -ge $nextScan) {
-      $found = [ForeverKeys]::Find($h)
+    # look for tables: during a login all the time, every 3 s while none is known, otherwise not at all
+    if ($burst -or ($tables.Count -eq 0 -and (Get-Date) -ge $nextScan)) {
       $nextScan = (Get-Date).AddSeconds(3)
-      if ($found.Count -eq 1) {
-        if ([ForeverKeys]::Write($h, $found[0], $RegionGroup, $key)) {
-          $table = $found[0]
-          Write-Host 'Server key written. If this login attempt fails, log in again without closing the game.' -ForegroundColor Green
-        }
-      } elseif ($found.Count -gt 1 -and -not $severalSaid) {
-        Write-Host "$($found.Count) key tables found; waiting until there is one." -ForegroundColor Yellow
-        $severalSaid = $true
+      foreach ($t in [ForeverKeys]::Find($h)) { $tables[$t] = $true }
+    }
+    # every known table: write the server key where the game has its own key; forget tables that are gone
+    $written = 0
+    foreach ($t in @($tables.Keys)) {
+      $state = [ForeverKeys]::State($h, $t, $RegionGroup, $key)
+      if ($state -eq 'invalid') { $tables.Remove($t); continue }
+      if ($state -eq 'original') {
+        if ([ForeverKeys]::Write($h, $t, $RegionGroup, $key)) { $written++ }
+        elseif (-not $writeFailSaid) { Write-Host 'Could not write the server key into the game (does it run as administrator?).' -ForegroundColor Yellow; $writeFailSaid = $true }
       }
     }
-    if (-not $burst) { Start-Sleep -Milliseconds 500 }
+    if ($written -gt 0) { Write-Host "Server key written ($written key table(s)). If this login attempt fails, log in again without closing the game." -ForegroundColor Green }
+    Start-Sleep -Milliseconds $(if ($burst) { 100 } else { 500 })
   }
   Write-Host 'The game was closed.'
 } finally {
