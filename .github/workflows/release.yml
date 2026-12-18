@@ -40,6 +40,7 @@ jobs:
           # true/false; any registry error other than "not found" fails the job instead of rebuilding. The assignment
           # carries publish.sh's exit status (bash -e stops here); echo "exists=$(...)" would hide it (tests/workflow-test.sh)
           exists=$(scripts/publish.sh exists --repo "$IMAGE_REPO" --version "$VERSION")
+          case "$exists" in true|false) ;; *) echo "publish.sh exists printed '$exists', not true or false" >&2; exit 1 ;; esac
           printf 'exists=%s\n' "$exists" >> "$GITHUB_OUTPUT"
       - name: Free disk space
         if: steps.exists.outputs.exists == 'false'
@@ -111,6 +112,7 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+      # Also runs when the version already exists: publish.sh release is idempotent and repairs a missing GitHub release or add-on asset.
       - name: Publish the image and the release
         if: vars.PUBLISH_ENABLED == 'true'
         env:

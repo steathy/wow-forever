@@ -108,3 +108,7 @@ code 2 and the `.env` variable to use instead.
 ## Credits
 
 ForeverCore and TrinityCore (GPL-2.0-or-later); blairham's Docker setup for ForeverCore. See `NOTICE`.
+
+## License
+
+GPL-2.0-or-later, like ForeverCore and TrinityCore: see `LICENSE` and `NOTICE`.

@@ -11,7 +11,7 @@ step=$(awk '/^ +id: exists$/ { f = 1 } f && /^ +run: \|$/ { r = 1; next } r && /
 assert_ok "the step is found in release.yml" test -n "$step"
 mkdir -p "$work/scripts"
 # shellcheck disable=SC2016  # $STUB expands in the stand-in
-printf '#!/bin/bash\ncase "$STUB" in true|false) echo "$STUB" ;; *) echo "registry error" >&2; exit 1 ;; esac\n' \
+printf '#!/bin/bash\ncase "$STUB" in true|false) echo "$STUB" ;; garbage) echo maybe ;; *) echo "registry error" >&2; exit 1 ;; esac\n' \
   > "$work/scripts/publish.sh"
 chmod +x "$work/scripts/publish.sh"
 # run_step <body> <stub answer>: a step body in $work as GitHub runs it; the step output goes to $work/out
@@ -27,6 +27,8 @@ for answer in true false; do
 done
 assert_fails "the step fails on a registry error" run_step "$step" error
 assert_eq "no output after a registry error" "" "$(cat "$work/out")"
+assert_fails "the step fails on an unexpected answer" run_step "$step" garbage
+assert_eq "no output after an unexpected answer" "" "$(cat "$work/out")"
 # control: this harness sees the bug it guards against (echo "exists=$(...)" passes with an empty value)
 # shellcheck disable=SC2016  # expands inside the step
 old='echo "exists=$(scripts/publish.sh exists --repo "$IMAGE_REPO" --version "$VERSION")" >> "$GITHUB_OUTPUT"'
