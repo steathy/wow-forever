@@ -15,15 +15,18 @@ Not affiliated with or endorsed by Blizzard Entertainment. You need your own WoW
 
 ## Game data
 
-Extract once from the client, and again only when an update says the data changed:
+Extract once from the client, and again only when an update says the data changed. Create the data folder first
+(otherwise Docker creates it owned by root, and the extractor cannot write to it):
 
 ```sh
+mkdir -p data
 docker run --rm --user "$(id -u):$(id -g)" \
   -v "/path/to/World of Warcraft:/wow:ro" -v "$PWD/data:/data" bluerocky/forevercore:latest extract
 ```
 
 The folder must hold `.build.info` and `_forever_`. Copy `data/` (dbc, gt, cameras, maps, vmaps, mmaps) to the
-server's `APPDATA/data`.
+server's `APPDATA/data`. worldserver runs as 99:100 and must be able to read all of it: if in doubt, run
+`chmod -R a+rX APPDATA/data` on the server.
 
 ## Certificates
 

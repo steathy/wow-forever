@@ -3,6 +3,9 @@
 #   EXTRACT_MMAPS=1 (default) also builds the navigation mesh (mmaps) that bots and pathfinding need.
 #   MMAPS_ONLY=1 rebuilds only the mmaps from the maps and vmaps already in /data (no client needed).
 set -euo pipefail
+# Game data is not secret, and worldserver (99:100) must read it wherever it is copied: world-readable files and
+# folders (the entrypoint's umask 027 would make them 0640/0750)
+umask 022
 WOW=${WOW_DIR:-/wow}
 OUT=${EXTRACT_OUT:-/data}
 BIN=/opt/trinitycore/bin
