@@ -6,9 +6,9 @@ here=$(cd "$(dirname "$0")" && pwd); repo=$(dirname "$here")
 # shellcheck source=tests/lib.sh
 . "$here/lib.sh"
 CRANE=${CRANE_IMAGE:-gcr.io/go-containerregistry/crane:v0.22.1@sha256:1f968817b95790bed063f71175aa6b8ff879fa17064020415f3e18bb6e6a36e1}
-work=$(mktemp -d); reg=fcreg$$; rport=$((35100 + RANDOM % 800))
+work=$(mktemp -d); reg=fcreg$$; rport=$((35100 + RANDOM % 800)); areg=fcareg$$; aport=$((36000 + RANDOM % 800))
 cleanup() {
-  docker rm -fv "$reg" >/dev/null 2>&1
+  docker rm -fv "$reg" "$areg" >/dev/null 2>&1
   docker rmi -f "fc-pub-a:$$" "fc-pub-b:$$" "fc-pub-c:$$" "fc-pub-d:$$" >/dev/null 2>&1
   rm -rf "$work"
 }
@@ -119,4 +119,41 @@ for mode in auth ratelimit transport; do
     "$repo/scripts/publish.sh" exists --repo "$R" --version v1.0.0-aaaaaaa
 done
 assert_ok "A's immutable tag is unchanged" test -n "$(dg v1.0.0-aaaaaaa)"
+# An authenticated registry: crane runs in a container as another uid and must still read the caller's mode-600 login
+# (the unauthenticated registry above cannot tell: crane then works anonymously). Throwaway credentials, temporary config.
+auser=fctest; apass=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+mkdir -p "$work/auth" "$work/dockercfg" "$work/emptycfg"
+docker run --rm --entrypoint htpasswd httpd:2.4-alpine -Bbn "$auser" "$apass" > "$work/auth/htpasswd" \
+  || { echo "cannot create the htpasswd file" >&2; exit 1; }
+docker run -d --name "$areg" -p "127.0.0.1:$aport:5000" -v "$work/auth:/auth:ro" -e REGISTRY_AUTH=htpasswd \
+  -e REGISTRY_AUTH_HTPASSWD_REALM=fctest -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2 >/dev/null \
+  || { echo "cannot start the authenticated registry" >&2; exit 1; }
+AR=127.0.0.1:$aport/forevercore
+for _ in $(seq 1 30); do
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$aport/v2/")" = 401 ] && break
+  sleep 1
+done
+printf '%s' "$apass" | DOCKER_CONFIG="$work/dockercfg" docker login "127.0.0.1:$aport" -u "$auser" --password-stdin >/dev/null \
+  || { echo "cannot log in to the authenticated registry" >&2; exit 1; }
+chmod 700 "$work/dockercfg"; chmod 600 "$work/dockercfg/config.json"   # as docker login leaves them
+chmod 700 "$work/emptycfg"
+adg() {
+  docker run --rm --network host --user "$(id -u):$(id -g)" -v "$work/dockercfg:/docker-config:ro" -e DOCKER_CONFIG=/docker-config \
+    "$CRANE" digest "$AR:$1" --insecure 2>/dev/null
+}
+apub() {
+  DOCKER_CONFIG="$work/dockercfg" "$repo/scripts/publish.sh" release --image "fc-pub-a:$$" --repo "$AR" --version v1.0.0-aaaaaaa \
+    --ref v1.0.0 --gh-repo test/repo --run-sha shaE \
+    && DOCKER_CONFIG="$work/dockercfg" "$repo/scripts/publish.sh" move-tags --repo "$AR" --version v1.0.0-aaaaaaa --ref v1.0.0 \
+      --gh-repo test/repo --run-sha shaE
+}
+rm -rf "$work/gh/releases/v1.0.0-aaaaaaa"
+echo shaE > "$work/gh/main_head"
+assert_ok "authenticated registry: release and move-tags" apub
+arel=$(adg v1.0.0-aaaaaaa)
+assert_ok "authenticated registry: the release exists" test -n "$arel"
+assert_eq "authenticated registry: :v1.0.0 -> the release" "$arel" "$(adg v1.0.0)"
+assert_eq "authenticated registry: :latest -> the release" "$arel" "$(adg latest)"
+DOCKER_CONFIG="$work/emptycfg" assert_fails "without credentials crane cannot tag on the authenticated registry" \
+  "$repo/scripts/publish.sh" move-tags --repo "$AR" --version v1.0.0-aaaaaaa --ref v1.0.0 --gh-repo test/repo --run-sha shaE
 finish

@@ -40,7 +40,8 @@ trap 'rm -rf "$work"' EXIT
 crane() {
   if [ -n "${CRANE_CMD:-}" ]; then "$CRANE_CMD" "$@"; return; fi
   local args=(--rm --network host) extra=() cfg=${DOCKER_CONFIG:-$HOME/.docker}
-  if [ -f "$cfg/config.json" ]; then args+=(-v "$cfg:/docker-config:ro" -e DOCKER_CONFIG=/docker-config); fi
+  # crane's image runs as uid 65532, and the registry login (mode 600) is readable only by its owner: run as the caller
+  if [ -f "$cfg/config.json" ]; then args+=(--user "$(id -u):$(id -g)" -v "$cfg:/docker-config:ro" -e DOCKER_CONFIG=/docker-config); fi
   if [ "${PUBLISH_INSECURE:-0}" = 1 ]; then extra=(--insecure); fi
   docker run "${args[@]}" "$CRANE_IMAGE" "$@" "${extra[@]}"
 }
