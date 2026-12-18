@@ -55,6 +55,7 @@ scripts/gen-certs.sh ./pki
    in the database volume on the first start and cannot be changed in `.env` afterwards (db-init would then fail
    to log in); `DB_PASSWORD` can be changed at any time.
 3. Compose Manager: Add New Stack, name `Forever`, stack directory = `APPDATA`. Compose Up.
+   Compose Manager runs the stack under its own project name: the stack name in lower case, with `-`, `.` and spaces turned into `_` (stack `Forever` → `forever`, `wow-forever` → `wow_forever`). Put `COMPOSE_PROJECT_NAME=<that name>` in `.env`, so the `docker compose` commands you run in `APPDATA` (rollback, restore) address the same containers.
 4. The first start imports the world (several minutes). Login opens when worldserver is healthy.
 5. DNS: point `trinity.actual.battle.net` at `SERVER_ADDRESS` (Pi-hole Local DNS record, or a hosts entry).
 6. Account: `docker attach forever-worldserver`, then `bnetaccount create player@local <password>` (the name needs an
@@ -63,8 +64,21 @@ scripts/gen-certs.sh ./pki
 
 ## Starting the client
 
-The client must be started with the portal set to the server and the server's public key written into the running
-game. (This section is completed with the method verified during setup.)
+The client needs its portal set to `trinity.actual.battle.net` and the server's login key written into the running game.
+Karrz's repack ships a small script that does both, `Play-WoWForever.ps1`; it needs only two files beside it.
+
+1. From the latest release of [Karrz-playerbots-wow-forever](https://github.com/Karrz1/Karrz-playerbots-wow-forever/releases/latest),
+   download `WoW-Forever-Bots-<version>.zip` and copy three files from its `repack` folder into a folder of your own,
+   inside a subfolder named `repack`: `Play-WoWForever.ps1`, `ClientBuild.ps1` and `client-builds.txt`.
+2. Check once that it finds your client (nothing is started or written):
+   `powershell -ExecutionPolicy Bypass -File <folder>\repack\Play-WoWForever.ps1 -Client "<World of Warcraft folder>" -NoUpdateCheck -CheckOnly`
+   It prints the game folder (`…\_forever_`) and `Portal: trinity.actual.battle.net (region group 8)`.
+3. Start the game with the same command without `-CheckOnly`, keep its window open while you play (it re-applies the key
+   when the client needs it and ends when the game closes), and log in with your account.
+
+The script writes `WTF\ForeverLauncher.wtf` (a copy of your `Config.wtf` with the portal) and starts the game with it; your
+own `Config.wtf` is not changed. It needs no administrator rights and changes neither the hosts file nor any certificate.
+After a client update, take the three files from the newer release.
 
 ## Updating
 
