@@ -1,0 +1,13 @@
+wow-forever: Docker packaging for ForeverCore (a server for the WoW Forever client)
+
+This repository contains only packaging: a Dockerfile, scripts, compose files and tests. The server is
+ForeverCore (https://github.com/Karrz1/ForeverCore), based on TrinityCore
+(https://github.com/TrinityCore/TrinityCore), licensed GPL-2.0-or-later. Every image records the exact
+ForeverCore tag it was built from in its labels (io.github.steathy.forevercore.upstream).
+
+Parts of docker/Dockerfile, docker/entrypoint.sh, docker/extract.sh and scripts/gen-certs.sh are adapted
+from blairham's Docker setup for ForeverCore (https://github.com/blairham/ForeverCore, branch up-docker,
+GPL-2.0-or-later).
+
+Not affiliated with or endorsed by Blizzard Entertainment. No game client files or game data are included:
+you need your own client.

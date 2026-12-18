@@ -1,0 +1,12 @@
+# Design docs live in a separate private repository; never commit them here
+docs/
+# Site values, secrets, game data
+.env
+compose/.env
+certs/
+data/
+*.pem
+*.key
+*.crt
+*.partial
+out/
