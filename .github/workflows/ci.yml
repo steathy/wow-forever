@@ -8,6 +8,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck tests/*.sh
+        run: shellcheck docker/*.sh docker/lib/*.sh scripts/*.sh tests/*.sh
       - name: lib self-test
         run: bash tests/lib-selftest.sh
