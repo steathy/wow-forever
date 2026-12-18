@@ -1,9 +1,110 @@
 # wow-forever
 
-Docker packaging for [ForeverCore](https://github.com/Karrz1/ForeverCore), a server for the WoW Forever client:
-one image (`bluerocky/forevercore`) with worldserver, bnetserver, the map extractors and an entrypoint that
-configures, backs up and updates the server, plus a compose stack for a home server.
+Docker packaging for [ForeverCore](https://github.com/Karrz1/ForeverCore), a server for the WoW Forever client.
+One image, `bluerocky/forevercore`, contains worldserver, bnetserver, the map extractors and an entrypoint that
+configures the servers, backs up the databases before every update and gates logins until the world is ready.
+`compose/` holds a stack for a home server.
 
-The operator guide (install, update, backup, rollback, client setup) is added as the stack is built.
+Not affiliated with or endorsed by Blizzard Entertainment. You need your own WoW Forever client.
 
-License: GPL-2.0-or-later (see `LICENSE` and `NOTICE`).
+## What you need
+
+- A Linux Docker host (tested on Unraid 7 with Compose Manager), about 4 GB RAM for the stack, 10 GB disk.
+- The WoW Forever client on a Windows PC (Battle.net; the build must be one the image accepts, see below).
+- A DNS server you control for your home network (e.g. Pi-hole), or a hosts-file entry on every client PC.
+
+## Game data
+
+Extract once from the client, and again only when an update says the data changed:
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "/path/to/World of Warcraft:/wow:ro" -v "$PWD/data:/data" bluerocky/forevercore:latest extract
+```
+
+The folder must hold `.build.info` and `_forever_`. Copy `data/` (dbc, gt, cameras, maps, vmaps, mmaps) to the
+server's `APPDATA/data`.
+
+## Certificates
+
+The client logs in to `trinity.actual.battle.net` over TLS. Create your own CA, limited to `*.actual.battle.net`:
+
+```sh
+scripts/gen-certs.sh ./pki
+```
+
+- `pki/forever.cert.pem` and `pki/forever.key.pem` go to `APPDATA/certs` (key mode 600, owned 99:100).
+- `pki/ca/forever_root_ca.crt` is imported on every client PC (elevated PowerShell):
+  `client\trust-ca.ps1 -CaCertificate forever_root_ca.crt -ExpectedSha256 <fingerprint>`. The fingerprint is the
+  `CA SHA-256 fingerprint` line `gen-certs.sh` prints; the script refuses any other certificate, and any CA whose name
+  constraint is not exactly "permitted: DNS actual.battle.net".
+- Store `pki/ca/forever_root_ca.key` and the fingerprint offline (a password manager) and delete the key from disk.
+- The server certificate is valid 395 days (the Mac client rejects longer ones). Renew it yearly: put the CA key back,
+  run `scripts/gen-certs.sh ./pki` again, copy the two server files, restart bnetserver.
+
+## Install (Unraid Compose Manager)
+
+1. Create `APPDATA` (e.g. `/srv/forever`, or a folder on your appdata share) with `data/`, `certs/`, `logs/`, `backups/`, `overrides/`;
+   `logs` and `backups` owned by 99:100.
+2. Copy `compose/docker-compose.yml` there, and `compose/.env.example` as `.env`. Set the passwords
+   (`openssl rand -hex 24`), `SERVER_ADDRESS` (the host's LAN address) and `TZ`.
+3. Compose Manager: Add New Stack, name `Forever`, stack directory = `APPDATA`. Compose Up.
+4. The first start imports the world (several minutes). Login opens when worldserver is healthy.
+5. DNS: point `trinity.actual.battle.net` at `SERVER_ADDRESS` (Pi-hole Local DNS record, or a hosts entry).
+6. Account: `docker attach forever-worldserver`, then `bnetaccount create player@local <password>` (the name needs an
+   `@`); detach with Ctrl+P, Ctrl+Q. Log in with `player@local`.
+7. On each client PC: `client\check-server.ps1` must print `All checks passed.`
+
+## Starting the client
+
+The client must be started with the portal set to the server and the server's public key written into the running
+game. (This section is completed with the method verified during setup.)
+
+## Updating
+
+`FOREVER_TAG=latest` follows new ForeverCore releases. When a new image is out (GitHub Releases of this repository),
+click **Update Stack**. Before the new version touches the databases, worldserver writes
+`backups/pre-update/pre-update-<old>-to-<new>-<time>.sql.gz` (all six databases). Login stays closed until the new
+version is fully started.
+
+New client builds: the image accepts the builds of its release's `client-builds.txt`. For a build it does not know
+yet, `CLIENT_BUILD=<build>` in `.env` lets it in (experimental: works only when nothing important changed).
+
+## Backups and rollback
+
+- Daily at `BACKUP_TIME`: `backups/daily/daily-<version>-<time>.sql.gz` (accounts, characters, bots), kept
+  `BACKUP_KEEP_DAYS` days. Restorable only onto the same version. `docker exec forever-backup /opt/forever/entrypoint.sh backup-now`
+  makes one immediately and prints its path; it exits 1 and writes nothing while worldserver is not ready, the first
+  install has not finished or an upgrade is pending.
+- Roll back an update:
+  1. `docker compose stop worldserver bnetserver backup` (the database keeps running).
+  2. `docker compose run --rm -e CONFIRM_RESTORE=yes worldserver restore /backups/pre-update/<archive>`
+  3. Put the two printed lines (`FOREVER_TAG=…`, `CLIENT_BUILD=…`) into `.env`, then Update Stack.
+  Characters created after the update are lost by a rollback.
+- Lost database volume: start the same image version fresh, then restore the newest daily archive onto it.
+
+## Overrides
+
+`APPDATA/overrides/worldserver.conf` and `bnetserver.conf` hold `Key = Value` lines loaded last. Keys the image manages
+(ports, database, realm, bots on/off, log routing, `Updates.*`, `LoginREST.*`, certificates) are refused with exit
+code 2 and the `.env` variable to use instead.
+
+## Exit codes and messages
+
+| Code | Meaning |
+|---|---|
+| 1 | An error (missing data, certificates, password, unreachable database, failed dump or update): the message names it. |
+| 2 | An override sets an image-managed key. |
+| 3 | The databases need a decision: the first install did not finish, the bot database has no seed record, or an upgrade to another version is in progress. The message says what to do. Nothing is cleared automatically. |
+
+## Publishing (maintainers)
+
+- The first image of a new setup is built on a workstation with `scripts/build-local.sh`, scanned, reviewed, and only
+  then pushed. CI publishes only when the repository variable `PUBLISH_ENABLED` is `true`.
+- CI needs secrets `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` (write-scoped) and `SCAN_PRIVATE_PATTERNS` (one regular
+  expression per line naming your private host names, domains and paths; never committed).
+- Locally the same patterns live in `~/.config/wow-forever/private-patterns`.
+
+## Credits
+
+ForeverCore and TrinityCore (GPL-2.0-or-later); blairham's Docker setup for ForeverCore. See `NOTICE`.

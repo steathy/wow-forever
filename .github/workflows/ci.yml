@@ -2,6 +2,11 @@ name: ci
 on:
   push:
   pull_request:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
 jobs:
   lint:
     runs-on: ubuntu-24.04
@@ -11,5 +16,23 @@ jobs:
         run: shellcheck docker/*.sh docker/lib/*.sh scripts/*.sh tests/*.sh
       - name: compose config
         run: docker compose -f compose/docker-compose.yml --env-file compose/.env.example config -q
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
       - name: lib self-test
         run: bash tests/lib-selftest.sh
+      - name: release workflow step test
+        run: bash tests/workflow-test.sh
+  tests:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: resolve-upstream
+        run: tests/resolve-test.sh
+      - name: config generation (newest upstream tag)
+        run: tests/config-test.sh --upstream "$(scripts/resolve-upstream.sh | sed -n 's/^FOREVER_REF=//p')"
+      - name: health probe, login gate, backup gating
+        run: tests/health-test.sh
+      - name: publishing
+        run: tests/publish-test.sh
