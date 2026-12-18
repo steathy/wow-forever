@@ -16,10 +16,10 @@ printf 'zz-test-site-name\n' > "$pat"
 [ -n "${SCAN_PRIVATE_PATTERNS:-}" ] && printf '%s\n' "$SCAN_PRIVATE_PATTERNS" >> "$pat"
 # plant <tag> <shell command>: an image derived from the one under test, with one planted file
 plant() { printf 'FROM %s\nUSER 0\nRUN %s\n' "$image" "$2" | docker build -q -t "$1" - >/dev/null; }
-# scan_says <image> <exit code> <text>: the scan exits with <exit code> and prints <text>
+# scan_says <image> <exit code> <text>: the scan exits with <exit code> and prints <text> (patterns: $SCAN_PAT or $pat)
 scan_says() {
   local out rc
-  out=$("$repo/scripts/scan-image.sh" "$1" "$pat" 2>&1)
+  out=$("$repo/scripts/scan-image.sh" "$1" "${SCAN_PAT:-$pat}" 2>&1)
   rc=$?
   [ "$rc" = "$2" ] && grep -qF -- "$3" <<<"$out"
 }
@@ -37,6 +37,9 @@ assert_ok "the planted credential is found" scan_says "$tag:cred" 1 "scan: crede
 
 assert_ok "plant a host name in our layer" plant "$tag:host" "echo 'Host = zz-test-site-name.example' > /opt/forever/planted.conf"
 assert_ok "the planted host name is found" scan_says "$tag:host" 1 "private pattern 1 matched in /opt/forever/planted.conf"
+printf 'zz-test-site-name' > "$work/patterns-nonl"
+SCAN_PAT=$work/patterns-nonl assert_ok "a pattern file without a final newline still matches" \
+  scan_says "$tag:host" 1 "private pattern 1 matched in /opt/forever/planted.conf"
 
 # A broken scan must exit 2, never 0: a docker stub that fails one step
 mkdir -p "$work/stub"

@@ -23,6 +23,8 @@ elif [ -n "${SCAN_PRIVATE_PATTERNS:-}" ]; then printf '%s\n' "$SCAN_PRIVATE_PATT
 elif [ -f "$HOME/.config/wow-forever/private-patterns" ]; then cp "$HOME/.config/wow-forever/private-patterns" "$patterns"
 else broken "no private patterns (README, Publishing)"; fi
 sed -i -e 's/\r$//' -e '/^[[:space:]]*$/d' -e '/^#/d' "$patterns" || broken "cannot read the patterns"
+# `read` skips a last line without a newline, which would silently drop that pattern (fail open): end the file with one
+[ -z "$(tail -c 1 "$patterns")" ] || printf '\n' >> "$patterns"
 [ -s "$patterns" ] || broken "the private pattern list is empty"
 while IFS= read -r p; do
   grep -qE -e "$p" /dev/null
