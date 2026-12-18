@@ -80,7 +80,9 @@ yet, `CLIENT_BUILD=<build>` in `.env` lets it in (experimental: works only when 
   1. `docker compose stop worldserver bnetserver backup` (the database keeps running).
   2. `docker compose run --rm -e CONFIRM_RESTORE=yes worldserver restore /backups/pre-update/<archive>`
   3. Put the two printed lines (`FOREVER_TAG=…`, `CLIENT_BUILD=…`) into `.env`, then Update Stack.
-  Characters created after the update are lost by a rollback.
+  Characters created after the update are lost by a rollback. Only setting an older `FOREVER_TAG` is not a
+  rollback: an image older than the deployed version refuses to start (exit 3) until its pre-update archive is
+  restored.
 - Lost database volume: start the same image version fresh, then restore the newest daily archive onto it.
 
 ## Overrides
@@ -95,7 +97,7 @@ code 2 and the `.env` variable to use instead.
 |---|---|
 | 1 | An error (missing data, certificates, password, unreachable database, failed dump or update): the message names it. |
 | 2 | An override sets an image-managed key. |
-| 3 | The databases need a decision: the first install did not finish, the bot database has no seed record, or an upgrade to another version is in progress. The message says what to do. Nothing is cleared automatically. |
+| 3 | The databases need a decision: the first install did not finish, the bot database has no seed record, an upgrade to another version is in progress, or the image is older than the deployed version. The message says what to do. Nothing is cleared automatically. |
 
 ## Publishing (maintainers)
 

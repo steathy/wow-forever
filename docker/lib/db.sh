@@ -93,7 +93,15 @@ decide_start() {
     return
   fi
   has deployed_version || die 3 "inconsistent deployment state: $(state_dump)"
-  if [ "${STATE[deployed_version]}" = "$FOREVER_VERSION" ]; then START_PATH=same; else START_PATH=upgrade; fi
+  if [ "${STATE[deployed_version]}" = "$FOREVER_VERSION" ]; then START_PATH=same; return; fi
+  # An older upstream ref must never run its updater against a newer schema: a rollback restores the update's
+  # pre-update archive first, and then takes the same-version path. The same ref with another packaging sha is an
+  # upgrade. The ref is the part before the first "-" (<ref>-<sha7>, or <ref>-<sha7>-dev for a test build).
+  local mine=${FOREVER_VERSION%%-*} deployed=${STATE[deployed_version]%%-*}
+  if [ "$mine" != "$deployed" ] && [ "$(printf '%s\n' "$mine" "$deployed" | sort -V | head -n 1)" = "$mine" ]; then
+    die 3 "this image ($FOREVER_VERSION) is older than the deployed version (${STATE[deployed_version]}); roll back with its pre-update archive (README, Roll back an update) instead. Nothing was changed."
+  fi
+  START_PATH=upgrade
 }
 
 # archive_schemas <archive>: the sorted schema names of an archive's CREATE DATABASE statements

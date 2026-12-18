@@ -188,10 +188,33 @@ section_failed_retry() {
   FC_ENV=CONFIRM_RESTORE=yes assert_ok "daily archive of B restores after the commit" fc "$B" restore "/backups/daily/daily-$B-1.sql.gz"
 }
 
+# Pre-publish review I5: an image older than the deployed version exits 3 and changes nothing; the same upstream ref
+# with another packaging sha is still an upgrade.
+section_downgrade() {
+  local before files out rc
+  before=$(st_all); files=$(pre_list)
+  out=$(fc "$A" db-prepare 2>&1); rc=$?
+  assert_eq "an older image (A over B) exits 3" 3 "$rc"
+  assert_ok "the message names both versions" grep -qF "this image ($A) is older than the deployed version ($B)" <<<"$out"
+  assert_eq "older image: state unchanged" "$before" "$(st_all)"
+  assert_eq "older image: no new dump" "$files" "$(pre_list)"
+  assert_exit "an older four-part ref (v0.0.1.9 over v0.0.2) exits 3" 3 fc v0.0.1.9-eeeeeee db-prepare
+  assert_eq "older four-part ref: state unchanged" "$before" "$(st_all)"
+  # the upgrade path's first database step, the pre-update dump, is made to fail, so the database stays as it is
+  rootq "REVOKE SELECT ON auth.* FROM 'trinity'@'%'"
+  out=$(fc v0.0.2-ddddddd db-prepare 2>&1); rc=$?
+  rootq "GRANT SELECT ON auth.* TO 'trinity'@'%'"
+  assert_ok "same ref, other sha: takes the upgrade path" grep -qF "start path: upgrade" <<<"$out"
+  assert_eq "same ref, other sha: the failed dump exits 1, not 3" 1 "$rc"
+  assert_eq "same ref, other sha: state unchanged after the failed dump" "$before" "$(st_all)"
+  assert_eq "same ref, other sha: no archive or partial file left" "$files" "$(pre_list)"
+}
+
 section_start
 section_upgrade
 section_restore
 section_daily
 section_failed_retry
+section_downgrade
 # -- sections added by later tasks go above this line --
 finish
