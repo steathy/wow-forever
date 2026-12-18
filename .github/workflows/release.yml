@@ -24,6 +24,10 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: write
+    # two runs for the same commit (a push and a schedule) never build and push the same immutable tag at once
+    concurrency:
+      group: release-${{ github.sha }}
+      cancel-in-progress: false
     outputs:
       version: ${{ steps.resolve.outputs.FOREVER_VERSION }}
       ref: ${{ steps.resolve.outputs.FOREVER_REF }}
@@ -118,14 +122,14 @@ jobs:
           tests/scan-test.sh "$IMAGE"
           scripts/scan-image.sh "$IMAGE" scripts/scan-generic-patterns.txt
       - name: Log in to Docker Hub
-        if: vars.PUBLISH_ENABLED == 'true'
+        if: vars.PUBLISH_ENABLED == 'true' && github.ref == 'refs/heads/main'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       # Also runs when the version already exists: publish.sh release is idempotent and repairs a missing GitHub release or add-on asset.
       - name: Publish the image and the release
-        if: vars.PUBLISH_ENABLED == 'true'
+        if: vars.PUBLISH_ENABLED == 'true' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.resolve.outputs.FOREVER_VERSION }}
@@ -135,7 +139,7 @@ jobs:
             --ref "$REF" --gh-repo "$GITHUB_REPOSITORY" --run-sha "$GITHUB_SHA"
   move-tags:
     needs: build
-    if: vars.PUBLISH_ENABLED == 'true'
+    if: vars.PUBLISH_ENABLED == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
