@@ -100,7 +100,8 @@ code 2 and the `.env` variable to use instead.
 ## Publishing (maintainers)
 
 - The first image of a new setup is built on a workstation with `scripts/build-local.sh`, scanned, reviewed, and only
-  then pushed. CI publishes only when the repository variable `PUBLISH_ENABLED` is `true`.
+  then pushed. `build-local.sh` gives the image its publishable name `bluerocky/forevercore:<version>` only after
+  every test and the scan passed. CI publishes only when the repository variable `PUBLISH_ENABLED` is `true`.
 - CI needs secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (write-scoped), and nothing else. Its scan uses the
   public, generic `scripts/scan-generic-patterns.txt`: CI images are built only from public inputs.
 - Your private list (one regular expression per line naming your own host names, domains and paths) lives only on
