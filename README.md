@@ -26,7 +26,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 The folder must hold `.build.info` and `_forever_`. Copy `data/` (dbc, gt, cameras, maps, vmaps, mmaps) to the
 server's `APPDATA/data`. worldserver runs as 99:100 and must be able to read all of it: if in doubt, run
-`chmod -R a+rX APPDATA/data` on the server.
+`chmod -R a+rX APPDATA/data` on the server. `GAME_DATA` in `.env` can point to another folder instead (e.g. a faster share).
 
 ## Certificates
 
@@ -47,7 +47,8 @@ scripts/gen-certs.sh ./pki
 
 ## Install (Unraid Compose Manager)
 
-1. Create `APPDATA` (e.g. `/srv/forever`, or a folder on your appdata share) with `data/`, `certs/`, `logs/`, `backups/`, `overrides/`;
+1. Create `APPDATA` (e.g. `/srv/forever`, or a folder on your appdata share) with `data/`, `certs/`, `logs/`, `backups/`, `overrides/`
+   (or set `GAME_DATA` in `.env` to put `data/` elsewhere);
    `logs` and `backups` owned by 99:100.
 2. Copy `compose/docker-compose.yml` there, and `compose/.env.example` as `.env`. Set the passwords
    (`openssl rand -hex 24`), `SERVER_ADDRESS` (the host's LAN address) and `TZ`. `MYSQL_ROOT_PASSWORD` is stored

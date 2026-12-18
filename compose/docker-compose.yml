@@ -76,8 +76,9 @@ services:
     ports:
       - "${SERVER_ADDRESS}:${WORLD_PORT:-8095}:${WORLD_PORT:-8095}"
     volumes:
-      - ${APPDATA:?set APPDATA in .env}/data:/opt/trinitycore/data:ro
-      - ${APPDATA}/logs:/opt/trinitycore/logs
+      # Game data may live elsewhere: GAME_DATA in .env (default APPDATA/data)
+      - ${GAME_DATA:-${APPDATA}/data}:/opt/trinitycore/data:ro
+      - ${APPDATA:?set APPDATA in .env}/logs:/opt/trinitycore/logs
       - ${APPDATA}/backups:/backups
       - ${APPDATA}/overrides:/overrides:ro
       - forever-run:/shared
