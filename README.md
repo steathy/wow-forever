@@ -9,7 +9,7 @@ Not affiliated with or endorsed by Blizzard Entertainment. You need your own WoW
 
 ## What you need
 
-- A Linux Docker host (tested on Unraid 7 with Compose Manager), about 4 GB RAM for the stack, 10 GB disk.
+- A Linux Docker host (built for Unraid 7 with Compose Manager), about 4 GB RAM for the stack, 10 GB disk.
 - The WoW Forever client on a Windows PC (Battle.net; the build must be one the image accepts, see below).
 - A DNS server you control for your home network (e.g. Pi-hole), or a hosts-file entry on every client PC.
 
@@ -50,7 +50,9 @@ scripts/gen-certs.sh ./pki
 1. Create `APPDATA` (e.g. `/srv/forever`, or a folder on your appdata share) with `data/`, `certs/`, `logs/`, `backups/`, `overrides/`;
    `logs` and `backups` owned by 99:100.
 2. Copy `compose/docker-compose.yml` there, and `compose/.env.example` as `.env`. Set the passwords
-   (`openssl rand -hex 24`), `SERVER_ADDRESS` (the host's LAN address) and `TZ`.
+   (`openssl rand -hex 24`), `SERVER_ADDRESS` (the host's LAN address) and `TZ`. `MYSQL_ROOT_PASSWORD` is stored
+   in the database volume on the first start and cannot be changed in `.env` afterwards (db-init would then fail
+   to log in); `DB_PASSWORD` can be changed at any time.
 3. Compose Manager: Add New Stack, name `Forever`, stack directory = `APPDATA`. Compose Up.
 4. The first start imports the world (several minutes). Login opens when worldserver is healthy.
 5. DNS: point `trinity.actual.battle.net` at `SERVER_ADDRESS` (Pi-hole Local DNS record, or a hosts entry).
@@ -67,8 +69,9 @@ game. (This section is completed with the method verified during setup.)
 
 `FOREVER_TAG=latest` follows new ForeverCore releases. When a new image is out (GitHub Releases of this repository),
 click **Update Stack**. Before the new version touches the databases, worldserver writes
-`backups/pre-update/pre-update-<old>-to-<new>-<time>.sql.gz` (all six databases). Login stays closed until the new
-version is fully started.
+`backups/pre-update/pre-update-<old>-to-<new>-<time>.sql.gz` (all six databases). While the new worldserver starts,
+the old bnetserver and backup containers can keep running until it is healthy: logging in may still work, but the
+realm shows offline until the new version is up. No data is at risk meanwhile.
 
 New client builds: the image accepts the builds of its release's `client-builds.txt`. For a build it does not know
 yet, `CLIENT_BUILD=<build>` in `.env` lets it in (experimental: works only when nothing important changed).
@@ -86,7 +89,9 @@ yet, `CLIENT_BUILD=<build>` in `.env` lets it in (experimental: works only when 
   Characters created after the update are lost by a rollback. Only setting an older `FOREVER_TAG` is not a
   rollback: an image older than the deployed version refuses to start (exit 3) until its pre-update archive is
   restored.
-- Lost database volume: start the same image version fresh, then restore the newest daily archive onto it.
+- Lost database volume: set `FOREVER_TAG` in `.env` to the version in the newest daily archive's name
+  (`daily-<version>-<time>.sql.gz`; `latest` may have moved on since), start that version fresh, then restore the
+  archive onto it.
 
 ## Overrides
 

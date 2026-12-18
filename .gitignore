@@ -4,9 +4,11 @@ docs/
 .env
 compose/.env
 certs/
-data/
+/data/
+# scripts/gen-certs.sh ./pki (README, Certificates): the CA key, certificates and serial file
+/pki/
 *.pem
 *.key
 *.crt
 *.partial
-out/
+/out/
