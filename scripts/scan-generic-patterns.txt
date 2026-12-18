@@ -1,0 +1,19 @@
+# Generic private-site patterns for scripts/scan-image.sh, used by CI (README, Publishing).
+# One extended regular expression per line, matched case-insensitively against the files our Dockerfile adds and the
+# image metadata. This file is public and not secret: it holds only patterns that fit any home server or workstation
+# (NAS shares, dynamic-DNS domains, local mount points and home folders), never a name, domain, path or address of a
+# particular person or site. The publishing workstation keeps its own list outside the repository.
+/mnt/disk[0-9]
+/boot/config
+/volume[0-9]+/
+/mnt/[a-z]/
+/home/[^/[:space:]]+/
+/Users/[^/[:space:]]+/
+[a-z]:[\\/]Users[\\/]
+quickconnect\.to
+myqnapcloud\.com
+duckdns\.org
+ddns\.net
+no-ip\.(com|org|biz|info)
+dyndns\.
+\.ts\.net

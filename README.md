@@ -101,9 +101,11 @@ code 2 and the `.env` variable to use instead.
 
 - The first image of a new setup is built on a workstation with `scripts/build-local.sh`, scanned, reviewed, and only
   then pushed. CI publishes only when the repository variable `PUBLISH_ENABLED` is `true`.
-- CI needs secrets `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` (write-scoped) and `SCAN_PRIVATE_PATTERNS` (one regular
-  expression per line naming your private host names, domains and paths; never committed).
-- Locally the same patterns live in `~/.config/wow-forever/private-patterns`.
+- CI needs secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (write-scoped), and nothing else. Its scan uses the
+  public, generic `scripts/scan-generic-patterns.txt`: CI images are built only from public inputs.
+- Your private list (one regular expression per line naming your own host names, domains and paths) lives only on
+  the publishing workstation, in `~/.config/wow-forever/private-patterns`. It is never committed and never given to
+  CI; `scripts/build-local.sh` and `scripts/scan-image.sh` use it for local publishes.
 
 ## Credits
 

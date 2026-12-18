@@ -10,8 +10,9 @@ on:
         description: "ForeverCore tag to build (default: the newest v* tag)"
         required: false
         default: ""
+# Every job states its own permissions; only build, which creates the GitHub release, may write.
 permissions:
-  contents: write
+  contents: read
 defaults:
   run:
     shell: bash
@@ -21,11 +22,15 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.resolve.outputs.FOREVER_VERSION }}
       ref: ${{ steps.resolve.outputs.FOREVER_REF }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Resolve upstream
         id: resolve
         env:
@@ -44,22 +49,23 @@ jobs:
           printf 'exists=%s\n' "$exists" >> "$GITHUB_OUTPUT"
       - name: Free disk space
         if: steps.exists.outputs.exists == 'false'
-        uses: jlumbroso/free-disk-space@v1.3.1
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
+        run: |
+          # The large preinstalled toolchains this build never uses, the swap file and the cached Docker images
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}" /usr/share/swift /usr/local/share/powershell \
+            /usr/local/share/chromium /opt/microsoft /opt/google /opt/az /usr/lib/google-cloud-sdk
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile
+          sudo docker image prune -af || true
+          df -h /
       - name: Set up buildx
         if: steps.exists.outputs.exists == 'false'
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Restore ccache
         if: steps.exists.outputs.exists == 'false'
         id: ccache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ccache
           key: ccache-${{ steps.resolve.outputs.FOREVER_REF }}-${{ github.sha }}
@@ -68,14 +74,14 @@ jobs:
             ccache-
       - name: Inject ccache into BuildKit
         if: steps.exists.outputs.exists == 'false'
-        uses: reproducible-containers/buildkit-cache-dance@v3
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
         with:
           cache-map: |
             {"ccache": {"target": "/root/.ccache", "id": "ccache"}}
           skip-extraction: ${{ steps.ccache.outputs.cache-hit }}
       - name: Build
         if: steps.exists.outputs.exists == 'false'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         env:
           # no git details in the build, and no attestations: the scan cannot read them (scripts/scan-image.sh)
           BUILDX_GIT_INFO: "0"
@@ -104,16 +110,16 @@ jobs:
           IMAGE: ${{ env.IMAGE_REPO }}:${{ steps.resolve.outputs.FOREVER_VERSION }}
           TDB_WORLD_FILE: ${{ steps.resolve.outputs.TDB_WORLD_FILE }}
           TDB_HOTFIXES_FILE: ${{ steps.resolve.outputs.TDB_HOTFIXES_FILE }}
-          SCAN_PRIVATE_PATTERNS: ${{ secrets.SCAN_PRIVATE_PATTERNS }}
         run: |
+          # CI scans with the public generic patterns; the owner's private list stays on the publishing workstation
           tests/smoke-test.sh "$IMAGE" "$TDB_WORLD_FILE" "$TDB_HOTFIXES_FILE"
           tests/config-test.sh --image "$IMAGE"
           tests/db-test.sh "$IMAGE"
           tests/scan-test.sh "$IMAGE"
-          scripts/scan-image.sh "$IMAGE"
+          scripts/scan-image.sh "$IMAGE" scripts/scan-generic-patterns.txt
       - name: Log in to Docker Hub
         if: vars.PUBLISH_ENABLED == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -131,13 +137,17 @@ jobs:
     needs: build
     if: vars.PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     concurrency:
       group: moving-tags
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}

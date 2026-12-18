@@ -3,8 +3,9 @@
 # Exit codes: 0 clean, 1 findings, 2 the scan itself failed (nothing may be published).
 # An image that carries attestation (or any other non-image) manifests is a finding: they would be pushed unscanned.
 # Needs docker, curl and jq.
-# Private site patterns come from the file argument, else $SCAN_PRIVATE_PATTERNS, else
-# ~/.config/wow-forever/private-patterns. Output names files, line numbers and pattern numbers, never a matched text.
+# Private site patterns come from the file argument, else ~/.config/wow-forever/private-patterns (the publishing
+# workstation's own list, never committed). CI passes the public scripts/scan-generic-patterns.txt.
+# Output names files, line numbers and pattern numbers, never a matched text.
 set -uo pipefail
 GITLEAKS_IMAGE=${GITLEAKS_IMAGE:-ghcr.io/gitleaks/gitleaks:v8.21.2}
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,7 +22,6 @@ mkdir -p "$scan/fs" "$scan/meta"
 # The private patterns (kept outside the scanned folder)
 patterns=$work/patterns
 if [ -n "${2:-}" ]; then cp "$2" "$patterns" || broken "cannot read $2"
-elif [ -n "${SCAN_PRIVATE_PATTERNS:-}" ]; then printf '%s\n' "$SCAN_PRIVATE_PATTERNS" > "$patterns"
 elif [ -f "$HOME/.config/wow-forever/private-patterns" ]; then cp "$HOME/.config/wow-forever/private-patterns" "$patterns"
 else broken "no private patterns (README, Publishing)"; fi
 sed -i -e 's/\r$//' -e '/^[[:space:]]*$/d' -e '/^#/d' "$patterns" || broken "cannot read the patterns"

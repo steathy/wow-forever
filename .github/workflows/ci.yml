@@ -10,8 +10,12 @@ defaults:
 jobs:
   lint:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: shellcheck
         run: shellcheck docker/*.sh docker/lib/*.sh scripts/*.sh tests/*.sh
       - name: compose config
@@ -24,10 +28,14 @@ jobs:
         run: bash tests/workflow-test.sh
   tests:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: resolve-upstream
         run: tests/resolve-test.sh
       - name: config generation (newest upstream tag)

@@ -12,9 +12,10 @@ image=${1:?usage: scan-test.sh <image>}
 work=$(mktemp -d); tag=fc-scan-$$
 trap 'rm -rf "$work"; docker rmi -f "$tag:ip" "$tag:cred" "$tag:host" "$tag:att" >/dev/null 2>&1' EXIT
 pat=$work/patterns
+# the test pattern first (pattern 1), then the public generic list (CI's), then this workstation's private list
 printf 'zz-test-site-name\n' > "$pat"
+cat "$repo/scripts/scan-generic-patterns.txt" >> "$pat"
 [ -f "$HOME/.config/wow-forever/private-patterns" ] && cat "$HOME/.config/wow-forever/private-patterns" >> "$pat"
-[ -n "${SCAN_PRIVATE_PATTERNS:-}" ] && printf '%s\n' "$SCAN_PRIVATE_PATTERNS" >> "$pat"
 # plant <tag> <shell command> [build option...]: an image derived from the one under test, with one planted file.
 # Built by the daemon's own builder (it sees the local image), without attestations unless an option asks for one,
 # so each plant is found for its own reason only.
