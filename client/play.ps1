@@ -1,28 +1,35 @@
 <#
 .SYNOPSIS
-  Starts the WoW Forever client against your own server. Windows PowerShell 5.1; no administrator rights.
+  Starts the WoW Forever client against your own server. Windows PowerShell 5.1 (64-bit); no administrator rights.
 .DESCRIPTION
-  Client 1.60.1.71427 contacts its login portal only when the portal name resolves to this PC (127.0.0.1); a portal on
-  a LAN address is never contacted. This script:
-   1. writes WTF\ForeverLauncher.wtf (a copy of Config.wtf with SET portal, and the display mode when asked) and starts
-      the game with -config ForeverLauncher.wtf; Config.wtf itself is not changed;
-   2. runs a plain TCP relay on 127.0.0.1 for the login ports (1119 and 8081) to the server while the game runs.
-  The world connection goes to the server directly (the realm's address). The portal name must resolve to 127.0.0.1
-  (hosts line "127.0.0.1 trinity.actual.battle.net", or a Pi-hole record); the script checks this first.
+  Client 1.60.1.71427 needs two things that this script provides while the game runs:
+   1. Login relay. The client contacts its login portal only when the portal name resolves to this PC (127.0.0.1); a
+      portal on a LAN address is never contacted. The script relays 127.0.0.1:1119 and 8081 (login and login REST) to
+      the server. The world connection goes to the server directly (the realm's address).
+   2. Server key. The world server signs its handshake with the server's key. The client checks it against a table of
+      12 public keys (12 records of 40 bytes: number 1-12, 32-byte key, flag, padding) that it builds in memory when you
+      press Log in. The script finds that table in the running game and writes the server's public key into the record
+      of the server's region group (8). Nothing on disk is changed.
+  It writes WTF\ForeverLauncher.wtf (a copy of Config.wtf with SET portal, and the display mode when asked) and starts
+  the game with -config ForeverLauncher.wtf; Config.wtf itself is not changed. The portal name must resolve to 127.0.0.1
+  (hosts line "127.0.0.1 trinity.actual.battle.net", or a Pi-hole record); the script checks this first. If the first
+  login fails because the key arrived too late, log in again without closing the game.
 .EXAMPLE
-  .\play.ps1 -Client "C:\Program Files (x86)\World of Warcraft" -Server 192.0.2.10 -CheckOnly
+  .\play.ps1 -Client "C:\Program Files (x86)\World of Warcraft" -Server 198.51.100.10 -CheckOnly
 .EXAMPLE
-  .\play.ps1 -Client "C:\Program Files (x86)\World of Warcraft" -Server 192.0.2.10 -Windowed -WindowSize 1600x900
+  .\play.ps1 -Client "C:\Program Files (x86)\World of Warcraft" -Server 198.51.100.10 -Windowed -WindowSize 1600x900
 #>
 [CmdletBinding()]
 param(
   [string]$Client,                                 # the World of Warcraft folder (holds _forever_), or _forever_ itself
   [Parameter(Mandatory = $true)][string]$Server,   # the server's address (SERVER_ADDRESS)
   [string]$Portal = 'trinity.actual.battle.net',
+  [string]$PublicKey = '02596F0D0C061A8B30745988FD72C59E29EC367FB0F341F28E0F08D037BAFC69',   # the server's (stock TrinityCore)
+  [int]$RegionGroup = 8,
   [switch]$Windowed,                               # play in a window (gxMaximize 0)
   [string]$WindowSize,                             # with -Windowed: e.g. 1600x900 (gxWindowedResolution)
   [switch]$Fullscreen,                             # back to full screen (gxMaximize 1)
-  [switch]$RelayOnly,                              # run only the relay (start the game another way); Ctrl+C ends it
+  [switch]$Attach,                                 # the game is already running: relay and key only
   [switch]$CheckOnly                               # print what would happen; start and write nothing
 )
 $ErrorActionPreference = 'Stop'
@@ -30,10 +37,16 @@ $LoginPorts = @(1119, 8081)   # bnetserver: login (bnet) and login REST
 
 if ($Server -notmatch '^[A-Za-z0-9.-]+$') { throw "Server '$Server' is not a host name or IPv4 address." }
 if ($Portal -notmatch '^[A-Za-z0-9.-]+\.actual\.battle\.net$') { throw "Portal '$Portal' must be a name under actual.battle.net." }
+if ($PublicKey -notmatch '^[0-9A-Fa-f]{64}$') { throw 'PublicKey must be 64 hex characters.' }
+if ($RegionGroup -lt 1 -or $RegionGroup -gt 12) { throw 'RegionGroup must be 1-12.' }
 if ($Windowed -and $Fullscreen) { throw 'Use -Windowed or -Fullscreen, not both.' }
 if ($WindowSize -and -not $Windowed) { throw '-WindowSize needs -Windowed.' }
 if ($WindowSize -and $WindowSize -notmatch '^\d{3,5}x\d{3,5}$') { throw "Window size '$WindowSize' must look like 1600x900." }
-if (-not $RelayOnly -and -not $Client) { throw 'Give -Client "<World of Warcraft folder>" (or use -RelayOnly).' }
+if ($Attach -and ($Windowed -or $Fullscreen)) { throw '-Windowed and -Fullscreen apply when this script starts the game, not with -Attach.' }
+if (-not $Attach -and -not $Client) { throw 'Give -Client "<World of Warcraft folder>" (or use -Attach).' }
+if (-not [Environment]::Is64BitProcess) { throw 'Run this script in 64-bit Windows PowerShell (the game is 64-bit).' }
+$key = New-Object byte[] 32
+for ($i = 0; $i -lt 32; $i++) { $key[$i] = [Convert]::ToByte($PublicKey.Substring($i * 2, 2), 16) }
 
 function Get-IPv4([string]$name) {
   @(try { [System.Net.Dns]::GetHostAddresses($name) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.IPAddressToString } } catch { })
@@ -51,7 +64,7 @@ function Set-Cvar([string[]]$all, [string]$name, [string]$value) {
   if (-not $seen) { $line }
 }
 $utf8 = New-Object System.Text.UTF8Encoding $false
-if (-not $RelayOnly) {
+if (-not $Attach) {
   $gameDir = $null
   foreach ($d in @($Client, (Join-Path $Client '_forever_'))) { if (Test-Path -LiteralPath (Join-Path $d 'Wow.exe')) { $gameDir = $d; break } }
   if (-not $gameDir) { throw "Wow.exe not found in '$Client' or in its _forever_ folder." }
@@ -70,23 +83,27 @@ if (-not $RelayOnly) {
 }
 
 $display = if ($Windowed) { 'window' + $(if ($WindowSize) { " $WindowSize" } else { '' }) } elseif ($Fullscreen) { 'full screen' } else { 'as the game last saved it' }
-if ($RelayOnly) { Write-Host 'Game:    not started (-RelayOnly)' } else { Write-Host "Game:    $(Join-Path $gameDir 'Wow.exe')"; Write-Host "Display: $display" }
+if ($Attach) { Write-Host 'Game:    already running (-Attach)' } else { Write-Host "Game:    $(Join-Path $gameDir 'Wow.exe')"; Write-Host "Display: $display" }
 Write-Host "Portal:  $Portal -> $(if ($portalIps) { $portalIps -join ', ' } else { 'does not resolve' })"
 Write-Host "Relay:   127.0.0.1:$($LoginPorts -join ',') -> $Server"
+Write-Host "Key:     region group $RegionGroup <- $($PublicKey.Substring(0, 8))..."
 if ($portalIps -notcontains '127.0.0.1') {
   $msg = "$Portal must resolve to 127.0.0.1 on this PC. As administrator, add this line to $env:SystemRoot\System32\drivers\etc\hosts:  127.0.0.1 $Portal  (or point a Pi-hole Local DNS record for it at 127.0.0.1)."
   if ($CheckOnly) { Write-Warning $msg } else { throw $msg }
 }
 if ($CheckOnly) { Write-Host 'Check only: nothing started, nothing written.'; return }
-if (-not $RelayOnly -and (Get-Process -Name Wow -ErrorAction SilentlyContinue)) { throw 'The game is already running: close it first, or use -RelayOnly.' }
+$running = Get-Process -Name Wow -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($Attach -and -not $running) { throw 'The game (Wow.exe) is not running.' }
+if (-not $Attach -and $running) { throw 'The game is already running: close it first, or use -Attach.' }
 
-# --- relay -------------------------------------------------------------------------------------------------------------------------
-$relaySource = @'
+# --- relay and key writer (C#) -----------------------------------------------------------------------------------------------------------
+$clientSource = @'
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -143,16 +160,103 @@ public static class ForeverRelay
         try { toEnd.Client.Shutdown(SocketShutdown.Send); } catch { }
     }
 }
+
+public static class ForeverKeys
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct MemInfo { public IntPtr BaseAddress; public IntPtr AllocationBase; public uint AllocationProtect; public IntPtr RegionSize; public uint State; public uint Protect; public uint Type; }
+
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr VirtualQueryEx(IntPtr h, IntPtr address, out MemInfo info, IntPtr size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadProcessMemory(IntPtr h, IntPtr address, byte[] buffer, IntPtr size, out IntPtr done);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteProcessMemory(IntPtr h, IntPtr address, byte[] buffer, IntPtr size, out IntPtr done);
+
+    const uint Access = 0x0400 | 0x0010 | 0x0020 | 0x0008;   // query information, read, write, operation
+    const int Records = 12, RecordSize = 40, TableSize = Records * RecordSize, Chunk = 8 << 20;
+
+    public static IntPtr Open(int pid) { return OpenProcess(Access, false, pid); }
+    public static void Close(IntPtr h) { if (h != IntPtr.Zero) CloseHandle(h); }
+
+    // Record i holds the number i+1, a 32-byte key that is not all zero, a flag 0 or 1, a byte 0 or 0x7F and two zero
+    // bytes; at least 6 records are flagged.
+    static bool IsTable(byte[] b, int at)
+    {
+        int flagged = 0;
+        for (int i = 0; i < Records; i++)
+        {
+            int o = at + i * RecordSize;
+            if (BitConverter.ToUInt32(b, o) != (uint)(i + 1)) return false;
+            byte flag = b[o + 36], extra = b[o + 37];
+            if (flag > 1 || (extra != 0 && extra != 0x7F) || b[o + 38] != 0 || b[o + 39] != 0) return false;
+            bool any = false;
+            for (int k = 4; k < 36; k++) if (b[o + k] != 0) { any = true; break; }
+            if (!any) return false;
+            flagged += flag;
+        }
+        return flagged >= 6;
+    }
+
+    // addresses of every key table in the game's committed, private, read/write memory
+    public static List<long> Find(IntPtr h)
+    {
+        List<long> found = new List<long>();
+        byte[] buf = new byte[Chunk];
+        MemInfo m;
+        IntPtr infoSize = (IntPtr)Marshal.SizeOf(typeof(MemInfo));
+        long address = 0;
+        while (VirtualQueryEx(h, (IntPtr)address, out m, infoSize) != IntPtr.Zero)
+        {
+            long start = m.BaseAddress.ToInt64(), size = m.RegionSize.ToInt64();
+            if (size <= 0) break;
+            if (m.State == 0x1000 && m.Type == 0x20000 && m.Protect == 0x04)
+            {
+                for (long pos = 0; pos < size; )
+                {
+                    int want = (int)Math.Min(Chunk, size - pos);
+                    IntPtr got;
+                    if (!ReadProcessMemory(h, (IntPtr)(start + pos), buf, (IntPtr)want, out got)) break;
+                    int n = (int)got.ToInt64();
+                    for (int i = 0; i + TableSize <= n; i += 4)
+                        if (buf[i] == 1 && buf[i + 1] == 0 && buf[i + 40] == 2 && IsTable(buf, i)) found.Add(start + pos + i);
+                    if (pos + want >= size) break;
+                    pos += want - TableSize + 4;   // overlap, so a table across a chunk border is still seen once
+                }
+            }
+            address = start + size;
+        }
+        return found;
+    }
+
+    // "invalid" (no table there any more), "original" or "patched"
+    public static string State(IntPtr h, long table, int group, byte[] key)
+    {
+        byte[] b = new byte[TableSize];
+        IntPtr got;
+        if (!ReadProcessMemory(h, (IntPtr)table, b, (IntPtr)TableSize, out got) || got.ToInt64() != TableSize || !IsTable(b, 0)) return "invalid";
+        int o = (group - 1) * RecordSize + 4;
+        for (int k = 0; k < 32; k++) if (b[o + k] != key[k]) return "original";
+        return "patched";
+    }
+
+    public static bool Write(IntPtr h, long table, int group, byte[] key)
+    {
+        IntPtr done;
+        long at = table + (group - 1) * RecordSize + 4;
+        if (!WriteProcessMemory(h, (IntPtr)at, key, (IntPtr)32, out done) || done.ToInt64() != 32) return false;
+        return State(h, table, group, key) == "patched";
+    }
+}
 '@
-if (-not ('ForeverRelay' -as [type])) {
+if (-not ('ForeverKeys' -as [type])) {
   # the C# compiler warns about LIB folders that no longer exist, which ErrorActionPreference Stop turns into an error
   $savedLib = $env:LIB
   $env:LIB = (@($env:LIB -split ';') | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) -join ';'
-  try { Add-Type -TypeDefinition $relaySource } finally { $env:LIB = $savedLib }
+  try { Add-Type -TypeDefinition $clientSource } finally { $env:LIB = $savedLib }
 }
 foreach ($p in $LoginPorts) {
   try { [ForeverRelay]::Add($Server, $p, $p) }
-  catch { [ForeverRelay]::Stop(); throw "Port $p on 127.0.0.1 is in use (is the WoW Forever launcher or another relay running?). Close it and try again." }
+  catch { [ForeverRelay]::Stop(); throw "Port $p on 127.0.0.1 is in use (is the WoW Forever launcher or another copy of this script running?). Close it and try again." }
 }
 
 $script:seen = 0
@@ -165,18 +269,55 @@ function Show-Relay {
   if ($e -and $e -ne $script:lastError) { Write-Host "Relay: could not reach $Server on port $e" -ForegroundColor Yellow; $script:lastError = $e }
 }
 
+$h = [IntPtr]::Zero
 try {
-  if ($RelayOnly) {
-    Write-Host 'Relay running. Start the game now; press Ctrl+C here when you are done.'
-    while ($true) { Show-Relay; Start-Sleep -Seconds 1 }
+  if ($Attach) {
+    $proc = $running
   } else {
     New-Item -ItemType Directory -Force -Path $wtfDir | Out-Null
     [System.IO.File]::WriteAllLines($wtf, [string[]]$lines, $utf8)
     $proc = Start-Process -FilePath (Join-Path $gameDir 'Wow.exe') -ArgumentList '-config', 'ForeverLauncher.wtf' -WorkingDirectory $gameDir -PassThru
-    Write-Host "Game started (process $($proc.Id)). Keep this window open while you play: the login goes through it."
-    while (-not $proc.HasExited) { Show-Relay; Start-Sleep -Seconds 1 }
-    Write-Host 'The game was closed.'
   }
+  $h = [ForeverKeys]::Open($proc.Id)
+  if ($h -eq [IntPtr]::Zero) { throw 'Could not open the game process: run this script as the same Windows user as the game (not as administrator).' }
+  Write-Host "Game running (process $($proc.Id)). Log in; keep this window open while you play: the login goes through it, and the server key is written when you press Log in."
+
+  $table = $null
+  $nextScan = [DateTime]::MinValue
+  $burstUntil = [DateTime]::MinValue
+  $connections = 0
+  $severalSaid = $false
+  while (-not $proc.HasExited) {
+    Show-Relay
+    if ([ForeverRelay]::Connections -ne $connections) {
+      $connections = [ForeverRelay]::Connections
+      $burstUntil = (Get-Date).AddSeconds(20)   # a login started: look for the table without pause
+    }
+    if ($table) {
+      $state = [ForeverKeys]::State($h, $table, $RegionGroup, $key)
+      if ($state -eq 'invalid') { $table = $null; continue }
+      if ($state -eq 'original' -and [ForeverKeys]::Write($h, $table, $RegionGroup, $key)) { Write-Host 'The game rebuilt its key table: server key written again.' -ForegroundColor Yellow }
+      Start-Sleep -Milliseconds 500
+      continue
+    }
+    $burst = (Get-Date) -lt $burstUntil
+    if ($burst -or (Get-Date) -ge $nextScan) {
+      $found = [ForeverKeys]::Find($h)
+      $nextScan = (Get-Date).AddSeconds(3)
+      if ($found.Count -eq 1) {
+        if ([ForeverKeys]::Write($h, $found[0], $RegionGroup, $key)) {
+          $table = $found[0]
+          Write-Host 'Server key written. If this login attempt fails, log in again without closing the game.' -ForegroundColor Green
+        }
+      } elseif ($found.Count -gt 1 -and -not $severalSaid) {
+        Write-Host "$($found.Count) key tables found; waiting until there is one." -ForegroundColor Yellow
+        $severalSaid = $true
+      }
+    }
+    if (-not $burst) { Start-Sleep -Milliseconds 500 }
+  }
+  Write-Host 'The game was closed.'
 } finally {
+  [ForeverKeys]::Close($h)
   [ForeverRelay]::Stop()
 }

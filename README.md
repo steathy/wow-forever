@@ -64,10 +64,14 @@ scripts/gen-certs.sh ./pki
 
 ## Starting the client
 
-Client 1.60.1.71427 contacts its login portal only when the portal name resolves to the PC itself (127.0.0.1); a portal
-on a LAN address is never contacted, and the login fails at once (BLZ51901016). `client\play.ps1` therefore runs a small
-relay on 127.0.0.1 for the login ports (1119 and 8081) to the server while the game runs; the game reaches the world
-server directly. It needs no administrator rights and patches nothing in the game.
+Client 1.60.1.71427 needs two things that `client\play.ps1` provides while the game runs. It contacts its login portal
+only when the portal name resolves to the PC itself (127.0.0.1); a portal on a LAN address is never contacted, and the
+login fails at once (BLZ51901016). So the script relays 127.0.0.1:1119 and 8081 (login and login REST) to the server;
+the game reaches the world server directly. And the world server signs its handshake with the server's key, which the
+client checks against a table of public keys it builds in memory when you press Log in; without the server's key there,
+the game disconnects right after the realm is chosen (WOW51900319). So the script finds that table in the running game
+and writes the server's public key (stock TrinityCore, region group 8) into it. It needs no administrator rights and
+changes no game file.
 
 1. Once per PC, make `trinity.actual.battle.net` resolve to 127.0.0.1: as administrator, add the line
    `127.0.0.1 trinity.actual.battle.net` to `C:\Windows\System32\drivers\etc\hosts` (or point a Pi-hole Local DNS record
@@ -76,19 +80,19 @@ server directly. It needs no administrator rights and patches nothing in the gam
 2. Check that it finds your client (nothing is started or written):
    `powershell -ExecutionPolicy Bypass -File client\play.ps1 -Client "<World of Warcraft folder>" -Server <SERVER_ADDRESS> -CheckOnly`
    It prints the game (`…\_forever_\Wow.exe`), `Portal: trinity.actual.battle.net -> 127.0.0.1` and the relay.
-3. Start the game with the same command without `-CheckOnly`. Add `-Windowed` (and e.g. `-WindowSize 1600x900`) to play
-   in a window; `-Fullscreen` goes back. Keep the window open while you play; it ends when the game closes.
+3. Start the game with the same command without `-CheckOnly`, and log in; keep the script's window open while you play
+   (it ends when the game closes). If the first login fails (WOW51900319: the key arrived too late), log in again without
+   closing the game. Add `-Windowed` (and e.g. `-WindowSize 1600x900`) to play in a window; `-Fullscreen` goes back.
 
 The script writes `WTF\ForeverLauncher.wtf` (a copy of your `Config.wtf` with the portal, and the display mode when
-asked) and starts the game with it; your own `Config.wtf` is not changed. `-RelayOnly` runs only the relay, for a game
-started another way.
+asked) and starts the game with it; your own `Config.wtf` is not changed. `-Attach` does the relay and the key for a game that is already running.
 
 Fallback: Karrz's launcher. From the latest release of
 [Karrz-playerbots-wow-forever](https://github.com/Karrz1/Karrz-playerbots-wow-forever/releases/latest), unpack
 `WoW-Forever-Friend-<version>.zip` into a folder of its own (not under `%TEMP%`: it refuses to run there) and start
 `WoWForeverLauncher.exe`. On its **Server** tab, **Add...** the server: address `SERVER_ADDRESS`, portal
 `trinity.actual.battle.net`, key and region group as offered. Press **PLAY** and allow its one prompt to point the portal at
-127.0.0.1 (it runs the same kind of relay). Do not run it and `play.ps1` at the same time: both listen on 127.0.0.1:1119
+127.0.0.1 (it runs the same kind of relay and writes the key the same way). Do not run it and `play.ps1` at the same time: both listen on 127.0.0.1:1119
 and 8081.
 
 ## Updating
