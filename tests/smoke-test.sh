@@ -12,7 +12,11 @@ inimg() { docker run --rm --entrypoint bash "$image" -c "$1"; }
 
 assert_ok "worldserver --version" inimg 'worldserver --version'
 assert_ok "bnetserver --version" inimg 'bnetserver --version'
-assert_eq "no missing shared libraries" "" "$(inimg 'ldd /opt/trinitycore/bin/* 2>/dev/null | grep "not found" || true')"
+# ldd every ELF file in bin/ (which also holds the TDB .sql and default .pem files) and lib/; no libc in the output
+# means ldd never ran, so an empty "not found" list proves nothing
+libs=$(inimg 'for f in /opt/trinitycore/bin/* /opt/trinitycore/lib/*; do [ "$(head -c 4 "$f" | tail -c 3)" = ELF ] && ldd "$f"; done 2>&1')
+assert_ok "ldd ran on the image's binaries and libraries" grep -q 'libc\.so' <<<"$libs"
+assert_eq "no missing shared libraries" "" "$(grep 'not found' <<<"$libs")"
 for t in mapextractor vmap4extractor vmap4assembler mmaps_generator; do
   assert_ok "$t present" inimg "test -x /opt/trinitycore/bin/$t"
 done
@@ -24,7 +28,11 @@ assert_ok "ForeverBots add-on present" inimg 'test -n "$(ls -A /opt/trinitycore/
 assert_eq "runs as 99:100" "99:100" "$(inimg 'echo "$(id -u):$(id -g)"')"
 assert_eq "/shared/ready owned by 99:100" "99:100" "$(inimg 'stat -c %u:%g /shared/ready')"
 assert_eq "auth custom SQL folder writable by 99" yes "$(inimg 'test -w /src/TrinityCore/sql/custom/auth && echo yes')"
-assert_eq "version command" "$(inimg 'echo "$FOREVER_VERSION"')" "$(docker run --rm "$image" version)"
+v=$(docker run --rm "$image" version)
+assert_ok "version command prints a version" test -n "$v"
+assert_eq "version command matches FOREVER_VERSION in the image" "$(inimg 'echo "$FOREVER_VERSION"')" "$v"
+assert_eq "version command matches the image's version label" \
+  "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image")" "$v"
 
 vol=fc-smoke-$$
 docker volume create "$vol" >/dev/null
