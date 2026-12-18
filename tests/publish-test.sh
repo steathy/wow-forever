@@ -5,7 +5,7 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd); repo=$(dirname "$here")
 # shellcheck source=tests/lib.sh
 . "$here/lib.sh"
-CRANE=${CRANE_IMAGE:-gcr.io/go-containerregistry/crane:v0.22.1}
+CRANE=${CRANE_IMAGE:-gcr.io/go-containerregistry/crane:v0.22.1@sha256:1f968817b95790bed063f71175aa6b8ff879fa17064020415f3e18bb6e6a36e1}
 work=$(mktemp -d); reg=fcreg$$; rport=$((35100 + RANDOM % 800))
 cleanup() {
   docker rm -fv "$reg" >/dev/null 2>&1

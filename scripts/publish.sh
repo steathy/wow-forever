@@ -12,7 +12,7 @@
 # PUBLISH_INSECURE=1 talks plain HTTP to the registry (tests with a local registry only). CRANE_CMD replaces crane
 # (tests only).
 set -euo pipefail
-CRANE_IMAGE=${CRANE_IMAGE:-gcr.io/go-containerregistry/crane:v0.22.1}
+CRANE_IMAGE=${CRANE_IMAGE:-gcr.io/go-containerregistry/crane:v0.22.1@sha256:1f968817b95790bed063f71175aa6b8ff879fa17064020415f3e18bb6e6a36e1}
 UPSTREAM=${UPSTREAM:-Karrz1/ForeverCore}
 TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$'
 sub=${1:?usage: publish.sh exists|release|move-tags --repo R --version V [--ref T --gh-repo O/N --run-sha S --image I]}
