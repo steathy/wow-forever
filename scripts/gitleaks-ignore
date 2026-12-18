@@ -1,0 +1,4 @@
+# gitleaks fingerprints of reviewed false positives in upstream content (ForeverCore, Ubuntu packages), one per line.
+# Add an entry only after the finding has been reviewed with the repository owner and is not a real credential.
+# Reviewed 2026-12-18: a SHA-1 file hash in the TDB updates table matched the facebook-page-access-token rule.
+/scan/fs/opt/trinitycore/bin/TDB_full_world_forever_2026_10_14.sql:facebook-page-access-token:8066

@@ -1,0 +1,7 @@
+# Reviewed private-address matches in upstream content: <path relative to the scan root><TAB><sha256 of the line>.
+# Get candidates locally with SCAN_SHOW_CANDIDATES=1 scripts/scan-image.sh <image>. Add an entry only after review
+# with the repository owner, and only for files the image takes unchanged from upstream.
+# Reviewed 2026-12-18: commented example addresses in Ubuntu's own configuration files.
+fs/etc/security/access.conf	7fd2b707f383af035c53b0b17bfd1cfc171c4d24a1e8cb9421a86d55351c8339
+fs/etc/security/access.conf	2ed996f878f16e7f6daa1de07e2a2a4c27fb3a7ccfe699b00ec2bf22beb085fe
+fs/etc/ssl/openssl.cnf	bf9b2a333177323e54a802b31b0e952e1cda0d275879af726ece442eb66e3afd

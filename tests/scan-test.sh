@@ -1,0 +1,56 @@
+#!/bin/bash
+# scan-image.sh: the real image is clean, each planted value is found for its own reason, and a broken scan
+# (docker export, inspect or history failing, or a missing image) exits 2 (design §13 Image scan).
+# Usage: tests/scan-test.sh <image>
+# shellcheck disable=SC2317  # helpers run through trap and the assert_* wrappers
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd); repo=$(dirname "$here")
+# shellcheck source=tests/lib.sh
+. "$here/lib.sh"
+image=${1:?usage: scan-test.sh <image>}
+work=$(mktemp -d); tag=fc-scan-$$
+trap 'rm -rf "$work"; docker rmi -f "$tag:ip" "$tag:cred" "$tag:host" >/dev/null 2>&1' EXIT
+pat=$work/patterns
+printf 'zz-test-site-name\n' > "$pat"
+[ -f "$HOME/.config/wow-forever/private-patterns" ] && cat "$HOME/.config/wow-forever/private-patterns" >> "$pat"
+[ -n "${SCAN_PRIVATE_PATTERNS:-}" ] && printf '%s\n' "$SCAN_PRIVATE_PATTERNS" >> "$pat"
+# plant <tag> <shell command>: an image derived from the one under test, with one planted file
+plant() { printf 'FROM %s\nUSER 0\nRUN %s\n' "$image" "$2" | docker build -q -t "$1" - >/dev/null; }
+# scan_says <image> <exit code> <text>: the scan exits with <exit code> and prints <text>
+scan_says() {
+  local out rc
+  out=$("$repo/scripts/scan-image.sh" "$1" "$pat" 2>&1)
+  rc=$?
+  [ "$rc" = "$2" ] && grep -qF -- "$3" <<<"$out"
+}
+
+assert_ok "the real image is clean (TDB game text included)" scan_says "$image" 0 "scan: clean"
+
+# A private-range address assembled from numbers, so no literal address is stored in this file
+addr=$(printf '%d.%d.%d.%d' 192 168 $((RANDOM % 200 + 20)) 50)
+assert_ok "plant a private address" plant "$tag:ip" "echo 'server = $addr' > /opt/trinitycore/etc/planted.conf"
+assert_ok "the planted address is found" scan_says "$tag:ip" 1 "private address in fs/opt/trinitycore/etc/planted.conf"
+
+token="ghp_$(head -c 96 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-36)"
+assert_ok "plant a credential" plant "$tag:cred" "echo 'GITHUB_TOKEN=$token' > /opt/trinitycore/etc/planted.env"
+assert_ok "the planted credential is found" scan_says "$tag:cred" 1 "scan: credentials found"
+
+assert_ok "plant a host name in our layer" plant "$tag:host" "echo 'Host = zz-test-site-name.example' > /opt/forever/planted.conf"
+assert_ok "the planted host name is found" scan_says "$tag:host" 1 "private pattern 1 matched in /opt/forever/planted.conf"
+
+# A broken scan must exit 2, never 0: a docker stub that fails one step
+mkdir -p "$work/stub"
+cat > "$work/stub/docker" <<'STUB'
+#!/bin/bash
+if [ "$1" = "${FAIL_STEP:-}" ]; then exit 17; fi
+if [ "$1 ${2:-}" = "image inspect" ] && [ "${FAIL_STEP:-}" = inspect ]; then exit 17; fi
+exec "$REAL_DOCKER" "$@"
+STUB
+chmod +x "$work/stub/docker"
+real_docker=$(command -v docker)
+for step in export inspect history; do
+  REAL_DOCKER=$real_docker FAIL_STEP=$step PATH="$work/stub:$PATH" \
+    assert_ok "a failing docker $step makes the scan exit 2" scan_says "$image" 2 "FAILED TO SCAN"
+done
+assert_ok "a missing image makes the scan exit 2" scan_says "fc-scan-missing-$$:none" 2 "FAILED TO SCAN"
+finish
