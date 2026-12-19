@@ -286,35 +286,43 @@ try {
   if ($h -eq [IntPtr]::Zero) { throw 'Could not open the game process: run this script as the same Windows user as the game (not as administrator).' }
   Write-Host "Game running (process $($proc.Id)). Log in; keep this window open while you play: the login goes through it, and the server key is written when you press Log in."
 
-  $tables = @{}   # address -> $true: the key tables known in the game
+  $table = $null   # the key table that holds the server key
   $nextScan = [DateTime]::MinValue
   $burstUntil = [DateTime]::MinValue
   $connections = 0
   $writeFailSaid = $false
+  $severalSaid = $false
   while (-not $proc.HasExited) {
     Show-Relay
     if ([ForeverRelay]::Connections -ne $connections) {
       $connections = [ForeverRelay]::Connections
-      $burstUntil = (Get-Date).AddSeconds(20)   # a login started: look for key tables without pause
+      $burstUntil = (Get-Date).AddSeconds(20)   # a login started: look for the key table without pause
     }
     $burst = (Get-Date) -lt $burstUntil
-    # look for tables: during a login all the time, every 3 s while none is known, otherwise not at all
-    if ($burst -or ($tables.Count -eq 0 -and (Get-Date) -ge $nextScan)) {
-      $nextScan = (Get-Date).AddSeconds(3)
-      foreach ($t in [ForeverKeys]::Find($h)) { $tables[$t] = $true }
-    }
-    # every known table: write the server key where the game has its own key; forget tables that are gone
-    $written = 0
-    foreach ($t in @($tables.Keys)) {
-      $state = [ForeverKeys]::State($h, $t, $RegionGroup, $key)
-      if ($state -eq 'invalid') { $tables.Remove($t); continue }
+    if ($table) {
+      # guard the table: write the key again if the game puts its own key back; look again if the table is gone
+      $state = [ForeverKeys]::State($h, $table, $RegionGroup, $key)
+      if ($state -eq 'invalid') { $table = $null; continue }
       if ($state -eq 'original') {
-        if ([ForeverKeys]::Write($h, $t, $RegionGroup, $key)) { $written++ }
+        if ([ForeverKeys]::Write($h, $table, $RegionGroup, $key)) { Write-Host 'The game put its own key back: server key written again.' -ForegroundColor Yellow }
         elseif (-not $writeFailSaid) { Write-Host 'Could not write the server key into the game (does it run as administrator?).' -ForegroundColor Yellow; $writeFailSaid = $true }
       }
+    } elseif ($burst -or (Get-Date) -ge $nextScan) {
+      # no table yet: look without pause during a login, otherwise every 3 s. Write only when exactly one table exists:
+      # writing into the other table the game builds while the world loads crashed it.
+      $nextScan = (Get-Date).AddSeconds(3)
+      $found = [ForeverKeys]::Find($h)
+      if ($found.Count -eq 1) {
+        if ([ForeverKeys]::Write($h, $found[0], $RegionGroup, $key)) {
+          $table = $found[0]
+          Write-Host 'Server key written. If this login attempt fails, log in again without closing the game.' -ForegroundColor Green
+        } elseif (-not $writeFailSaid) { Write-Host 'Could not write the server key into the game (does it run as administrator?).' -ForegroundColor Yellow; $writeFailSaid = $true }
+      } elseif ($found.Count -gt 1 -and -not $severalSaid) {
+        Write-Host "$($found.Count) key tables found; waiting until there is one." -ForegroundColor Yellow
+        $severalSaid = $true
+      }
     }
-    if ($written -gt 0) { Write-Host "Server key written ($written key table(s)). If this login attempt fails, log in again without closing the game." -ForegroundColor Green }
-    Start-Sleep -Milliseconds $(if ($burst) { 100 } else { 500 })
+    Start-Sleep -Milliseconds $(if ($burst -and -not $table) { 100 } else { 500 })
   }
   Write-Host 'The game was closed.'
 } finally {
