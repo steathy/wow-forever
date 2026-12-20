@@ -3,10 +3,12 @@
 use std::ffi::OsString;
 
 pub mod detect;
+pub mod display;
 pub mod settings;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub mod winutil;
+pub mod wtf;
 
 /// The login portal name the client is started with. It must resolve to 127.0.0.1 on this PC.
 pub const PORTAL: &str = "trinity.actual.battle.net";
