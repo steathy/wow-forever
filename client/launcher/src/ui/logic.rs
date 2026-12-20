@@ -15,9 +15,10 @@ pub enum Dot {
     Red,
 }
 
-/// The button beside the status line.
+/// What the status row's one button offers besides Play (`button_label`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fix {
+    /// Nothing to fix: the button plays.
     None,
     /// "Fix hosts…": the hosts line, through one UAC prompt.
     Hosts,
@@ -34,7 +35,7 @@ pub struct StatusView {
 }
 
 impl StatusView {
-    /// A status without a fix button.
+    /// A status without a fix: the button plays.
     pub fn new(dot: Dot, text: impl Into<String>) -> StatusView {
         StatusView {
             dot,

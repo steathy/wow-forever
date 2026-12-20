@@ -6,8 +6,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetDlgItem, GetWindowTextW, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow, HMENU,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_VISIBLE,
+    CreateWindowExW, GetDlgItem, GetWindowTextW, SendMessageW, SetWindowPos, SetWindowTextW, HMENU, SWP_NOACTIVATE,
+    SWP_NOZORDER, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_VISIBLE,
 };
 
 use super::layout::{self, Item, Kind};
@@ -123,12 +123,6 @@ pub fn set_checked(parent: HWND, id: i32, on: bool) {
 pub fn enable(parent: HWND, id: i32, on: bool) {
     unsafe {
         let _ = EnableWindow(get(parent, id), on);
-    }
-}
-
-pub fn show(parent: HWND, id: i32, on: bool) {
-    unsafe {
-        let _ = ShowWindow(get(parent, id), if on { SW_SHOW } else { SW_HIDE });
     }
 }
 

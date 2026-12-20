@@ -355,11 +355,12 @@ impl App {
         // the first line's vertical centre is the dot's at every DPI: the line height is measured on this DC, with
         // the status text's font (the body font) selected; a long message wraps to a second line below
         let mut metrics = TEXTMETRICW::default();
-        let _ = GetTextMetricsW(hdc, &mut metrics);
+        let measured = GetTextMetricsW(hdc, &mut metrics).as_bool() && metrics.tmHeight > 0;
+        let line_height = if measured { metrics.tmHeight } else { scale(16) }; // the dialog font's usual line
         let (x, y, w, h) = layout::STATUS_TEXT;
         let text = RECT {
             left: scale(x),
-            top: layout::text_top(dpi, metrics.tmHeight),
+            top: layout::text_top(dpi, line_height),
             right: scale(x + w),
             bottom: scale(y + h),
         };
