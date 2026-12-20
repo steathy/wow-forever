@@ -281,7 +281,10 @@ mod tests {
         for error in [
             StartError::Check("why".into()),
             StartError::SeveralGames(2),
-            StartError::PortBusy(1119),
+            StartError::Ports(vec![crate::ports::Problem::Failed {
+                port: 1119,
+                error: "x".into(),
+            }]),
             StartError::Open,
         ] {
             let view = view_of_start_error(&error);

@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::keys::{self, GameProcess, Memory, ProcessMemory, Scanner, TableState};
+use crate::ports::{self, Problem};
 use crate::relay::{Relay, RelayError, Route};
 use crate::settings::{Display, Resolution, Settings};
 use crate::wtf::{self, DisplayMode};
@@ -133,8 +134,8 @@ pub enum StartError {
     Portal(String),
     /// More than one copy of the game runs.
     SeveralGames(usize),
-    /// This relay port on 127.0.0.1 is taken.
-    PortBusy(u16),
+    /// Relay ports on 127.0.0.1 that could not be opened, and why.
+    Ports(Vec<Problem>),
     /// ForeverLauncher.wtf could not be written.
     Wtf(String),
     /// Wow.exe could not be started.
@@ -148,9 +149,7 @@ impl StartError {
         match self {
             StartError::Check(message) | StartError::Portal(message) => message.clone(),
             StartError::SeveralGames(n) => format!("{n} copies of Wow.exe are running: close the others first."),
-            StartError::PortBusy(port) => format!(
-                "Port {port} on 127.0.0.1 is in use: close Karrz's launcher or another relay, then press Play again."
-            ),
+            StartError::Ports(problems) => ports::message(problems),
             StartError::Wtf(e) => format!(r"Could not write WTF\ForeverLauncher.wtf: {e}"),
             StartError::Launch(e) => format!("Could not start Wow.exe: {e}"),
             StartError::Open => "Could not open the game process: run the launcher as the same Windows user as the \
@@ -228,7 +227,7 @@ pub fn start(
     ];
     let mut relay = match Relay::start(&routes) {
         Ok(relay) => relay,
-        Err(RelayError::PortBusy(port)) => return Err(StartError::PortBusy(port)),
+        Err(RelayError::Ports(problems)) => return Err(StartError::Ports(problems)),
     };
     let pid = match decision {
         // the running game owns ForeverLauncher.wtf: it is never written for Attach
@@ -1017,10 +1016,16 @@ mod tests {
 
         let blocker = TcpListener::bind(("127.0.0.1", req.local_rest_port)).unwrap(); // another relay has it
         let (emit, _said) = events();
-        assert_eq!(
-            start(&req, &decision, &system, emit).err(),
-            Some(StartError::PortBusy(req.local_rest_port))
-        );
+        match start(&req, &decision, &system, emit).err() {
+            Some(StartError::Ports(problems)) => match problems.as_slice() {
+                [Problem::InUse { port, owner }] => {
+                    assert_eq!(*port, req.local_rest_port);
+                    assert_eq!(owner.pid, std::process::id()); // the blocker is this test's own listener
+                }
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
         assert!(is_free(req.local_login_port)); // the first port was released again
         assert!(!dir.path().join("WTF").exists()); // nothing written
         assert_eq!(system.launched(), 0); // nothing started
@@ -1075,10 +1080,14 @@ mod tests {
         let mut session = start(&req, &Decision::Launch, &system, emit).unwrap();
         // even past the gate a second start cannot run beside the first: the relay ports are taken
         let (emit, _said2) = events();
-        assert_eq!(
-            start(&req, &Decision::Launch, &system, emit).err(),
-            Some(StartError::PortBusy(req.local_login_port))
-        );
+        match start(&req, &Decision::Launch, &system, emit).err() {
+            Some(StartError::Ports(problems)) => {
+                let ports: Vec<u16> = problems.iter().map(Problem::port).collect();
+                assert_eq!(ports, vec![req.local_login_port, req.local_rest_port]);
+                // both are reported
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(system.launched(), 1);
 
         session.stop();
@@ -1253,12 +1262,17 @@ mod tests {
         assert_eq!(StartError::Check("why".into()).text(), "why");
         assert_eq!(StartError::Portal("why".into()).text(), "why");
         assert!(StartError::SeveralGames(2).text().contains("2 copies of Wow.exe"));
-        assert!(StartError::PortBusy(8081)
+        let karrz = vec![Problem::InUse {
+            port: 8081,
+            owner: ports::Owner {
+                pid: 4321,
+                name: "KarrzLauncher.exe".into(),
+            },
+        }];
+        assert_eq!(StartError::Ports(karrz.clone()).text(), ports::message(&karrz));
+        assert!(StartError::Ports(karrz)
             .text()
-            .contains("Port 8081 on 127.0.0.1 is in use"));
-        assert!(StartError::PortBusy(8081)
-            .text()
-            .contains("Karrz's launcher or another relay"));
+            .starts_with("Port 8081 on 127.0.0.1 is in use by KarrzLauncher.exe (pid 4321)"));
         assert!(StartError::Wtf("denied".into())
             .text()
             .contains("ForeverLauncher.wtf: denied"));

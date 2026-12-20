@@ -7,8 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::ports::{self, Problem};
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BUFFER: usize = 65536;
+/// The listeners do not block: each accept loop looks for a connection, and for the stop flag, this often.
+const ACCEPT_POLL: Duration = Duration::from_millis(100);
 
 /// One relayed port: 127.0.0.1:`local_port` -> `server`:`server_port`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,8 +24,8 @@ pub struct Route {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RelayError {
-    /// This local port could not be bound; the ports bound before it were released again.
-    PortBusy(u16),
+    /// These local ports could not be bound (every port was tried); the ports that were bound are released again.
+    Ports(Vec<Problem>),
 }
 
 struct Shared {
@@ -51,7 +55,8 @@ pub fn resolve_ipv4(name: &str) -> Vec<Ipv4Addr> {
 }
 
 impl Relay {
-    /// Binds every local port first; if one is busy, the ones already bound are released again.
+    /// Binds every local port first; if any cannot be bound, the ones that were bound are released again and every
+    /// problem is reported.
     pub fn start(routes: &[Route]) -> Result<Relay, RelayError> {
         Relay::start_with(routes, false)
     }
@@ -60,11 +65,17 @@ impl Relay {
     /// refuses as a target (it would forward to its own listener).
     pub(crate) fn start_with(routes: &[Route], allow_loopback: bool) -> Result<Relay, RelayError> {
         let mut listeners = Vec::new();
+        let mut problems = Vec::new();
         for route in routes {
-            match TcpListener::bind((Ipv4Addr::LOCALHOST, route.local_port)) {
+            let bound = TcpListener::bind((Ipv4Addr::LOCALHOST, route.local_port))
+                .and_then(|listener| listener.set_nonblocking(true).map(|()| listener));
+            match bound {
                 Ok(listener) => listeners.push(listener),
-                Err(_) => return Err(RelayError::PortBusy(route.local_port)), // dropping `listeners` frees them
+                Err(e) => problems.push(ports::classify(route.local_port, &e, &ports::RealLookup)),
             }
+        }
+        if !problems.is_empty() {
+            return Err(RelayError::Ports(problems)); // dropping `listeners` frees the ports that were bound
         }
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
@@ -97,18 +108,12 @@ impl Relay {
         &self.ports
     }
 
-    /// Stops listening and returns when the local ports are free. Connections in progress end on their own.
+    /// Stops listening and returns when the local ports are free (within about `ACCEPT_POLL`): each accept loop sees
+    /// the stop flag on its next look and drops its listener. Connections in progress end on their own.
     pub fn stop(&mut self) {
-        if self.shared.stop.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let threads: Vec<JoinHandle<()>> = self.threads.drain(..).collect();
-        for (&port, thread) in self.ports.iter().zip(threads) {
-            // wake accept(), which then sees the stop flag and ends its thread
-            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            if TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok() {
-                let _ = thread.join();
-            } // if the wake-up failed, the thread is left alone: it ends with the process
+        self.shared.stop.store(true, Ordering::SeqCst);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
         }
     }
 }
@@ -120,20 +125,21 @@ impl Drop for Relay {
 }
 
 fn accept_loop(listener: TcpListener, route: Route, shared: Arc<Shared>) {
-    loop {
-        let accepted = listener.accept();
-        if shared.stop.load(Ordering::SeqCst) {
-            return; // dropping the listener frees the port
-        }
-        match accepted {
+    while !shared.stop.load(Ordering::SeqCst) {
+        match listener.accept() {
             Ok((client, _)) => {
+                // an accepted socket inherits the listener's non-blocking mode: the pipe's copies block
+                if client.set_nonblocking(false).is_err() {
+                    continue;
+                }
                 shared.connections.fetch_add(1, Ordering::SeqCst);
                 let (route, shared) = (route.clone(), shared.clone());
                 thread::spawn(move || pipe(client, route, shared));
             }
-            Err(_) => thread::sleep(Duration::from_millis(50)),
+            Err(_) => thread::sleep(ACCEPT_POLL), // no connection waiting (or a passing error): look again soon
         }
     }
+    // returning drops the listener: the port is free
 }
 
 /// One connection: this thread copies server -> client, a second one client -> server.
@@ -329,7 +335,16 @@ mod tests {
                 server_port: 8081,
             },
         ];
-        assert_eq!(Relay::start(&routes).err(), Some(RelayError::PortBusy(busy)));
+        match Relay::start(&routes).err() {
+            Some(RelayError::Ports(problems)) => match problems.as_slice() {
+                [Problem::InUse { port, owner }] => {
+                    assert_eq!(*port, busy);
+                    assert_eq!(owner.pid, std::process::id()); // the blocker is this test's own listener
+                }
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
         assert!(is_free(first));
         drop(blocker);
         let mut relay = Relay::start(&routes).unwrap();
@@ -337,6 +352,41 @@ mod tests {
         assert!(!is_free(first) && !is_free(busy));
         relay.stop();
         assert!(is_free(first) && is_free(busy));
+    }
+
+    #[test]
+    fn every_busy_port_is_reported_and_none_stays_bound() {
+        let (a, b) = (
+            TcpListener::bind(("127.0.0.1", 0)).unwrap(),
+            TcpListener::bind(("127.0.0.1", 0)).unwrap(),
+        );
+        let (pa, pb) = (a.local_addr().unwrap().port(), b.local_addr().unwrap().port());
+        let free = free_port();
+        let route = |local_port| Route {
+            local_port,
+            server: "198.51.100.10".into(),
+            server_port: 1119,
+        };
+        match Relay::start(&[route(pa), route(free), route(pb)]).err() {
+            Some(RelayError::Ports(problems)) => {
+                assert_eq!(problems.iter().map(Problem::port).collect::<Vec<_>>(), vec![pa, pb]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(is_free(free));
+    }
+
+    #[test]
+    fn stop_frees_the_ports_at_once_even_with_a_connection_open() {
+        let mut relay = relay_to(server(echo));
+        let port = relay.ports()[0];
+        let client = connect(&relay);
+        assert!(wait_until(|| relay.connections() == 1));
+        let began = Instant::now();
+        relay.stop();
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        assert!(is_free(port));
+        drop(client);
     }
 
     #[test]
