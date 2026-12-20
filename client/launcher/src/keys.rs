@@ -149,10 +149,15 @@ pub enum TableState {
     Patched,
 }
 
-/// What is at `table` now. `group` is 1-12.
+/// A region group names one of the table's records: 1-12.
+fn is_group(group: u32) -> bool {
+    (1..=RECORDS as u32).contains(&group)
+}
+
+/// What is at `table` now. `group` is 1-12; any other names no record, so the state is `Invalid`.
 pub fn state(memory: &dyn Memory, table: u64, group: u32, key: &[u8; 32]) -> TableState {
     let mut bytes = [0u8; TABLE_SIZE];
-    if memory.read(table, &mut bytes) != Some(TABLE_SIZE) || !is_table(&bytes) {
+    if !is_group(group) || memory.read(table, &mut bytes) != Some(TABLE_SIZE) || !is_table(&bytes) {
         return TableState::Invalid;
     }
     let at = (group as usize - 1) * RECORD_SIZE + 4;
@@ -163,8 +168,12 @@ pub fn state(memory: &dyn Memory, table: u64, group: u32, key: &[u8; 32]) -> Tab
     }
 }
 
-/// Writes the key into the record of the region group and reads the table back. `group` is 1-12.
+/// Writes the key into the record of the region group and reads the table back. `group` is 1-12; for any other
+/// nothing is written: this writes into another process's memory, so it never writes outside the table.
 pub fn write(memory: &dyn Memory, table: u64, group: u32, key: &[u8; 32]) -> bool {
+    if !is_group(group) {
+        return false;
+    }
     let at = table + (group as u64 - 1) * RECORD_SIZE as u64 + 4;
     memory.write(at, key) && state(memory, table, group, key) == TableState::Patched
 }
@@ -414,6 +423,19 @@ mod tests {
 
         assert_eq!(state(&memory, table + 4, 8, &key), TableState::Invalid); // no table starts there
         assert_eq!(state(&memory, 0x9999_0000, 8, &key), TableState::Invalid); // unreadable
+    }
+
+    #[test]
+    fn a_region_group_outside_1_to_12_is_never_written() {
+        let memory = FakeMemory::new(4096);
+        memory.put_table(1000);
+        let (table, key) = (memory.base() + 1000, test_key());
+        let before = memory.bytes(0, 4096);
+        for group in [0, 13, u32::MAX] {
+            assert_eq!(state(&memory, table, group, &key), TableState::Invalid, "group {group}");
+            assert!(!write(&memory, table, group, &key), "group {group}");
+            assert_eq!(memory.bytes(0, 4096), before, "group {group}"); // not one byte changed
+        }
     }
 
     #[test]

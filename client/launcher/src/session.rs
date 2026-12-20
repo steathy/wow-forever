@@ -155,6 +155,11 @@ pub fn preflight(req: &PlayRequest, system: &dyn System) -> Result<Decision, Sta
     }
 }
 
+/// `start` refuses to launch: a game was started while Play's questions were open.
+pub const STARTED_MEANWHILE: &str = "Wow.exe was started in the meantime: press Play again to attach to it.";
+/// `start` refuses to attach: the game exited while Play's questions were open.
+pub const GAME_GONE: &str = "The game is no longer running: press Play again.";
+
 /// Spec section 5, steps 3 to 5: bind both relay ports, then (launch only) write the WTF and start the game,
 /// open the process, start the watcher. Every failure releases the relay before it returns. `on_event` is
 /// called on the watcher's thread.
@@ -164,6 +169,19 @@ pub fn start(
     system: &dyn System,
     on_event: Box<dyn Fn(Event) + Send>,
 ) -> Result<Session, StartError> {
+    // Play's questions may stay open for any time after `preflight`: look at the running games again, by the same
+    // rule, before anything is bound or written. Launch only when none runs; attach only to the game that runs.
+    let games = system.games();
+    if games.len() > 1 {
+        return Err(StartError::SeveralGames(games.len()));
+    }
+    match decision {
+        Decision::Launch if !games.is_empty() => return Err(StartError::Check(STARTED_MEANWHILE.to_string())),
+        Decision::Attach(game) if !games.iter().any(|running| running.pid == game.pid) => {
+            return Err(StartError::Check(GAME_GONE.to_string()));
+        }
+        _ => {}
+    }
     let server = req.server.trim().to_string();
     let routes = [
         Route {
@@ -963,15 +981,87 @@ mod tests {
     #[test]
     fn a_game_that_cannot_be_opened_releases_the_relay() {
         let dir = game_dir();
-        let system = FakeSystem::new();
-        let req = request(dir.path());
-        let gone = Decision::Attach(GameProcess {
+        let mut system = FakeSystem::new();
+        system.games = vec![GameProcess {
             pid: 0xFFFF_FFF0,
             path: String::new(),
-        }); // no such process
+        }]; // listed as running, but no such process can be opened
+        let req = request(dir.path());
+        let gone = Decision::Attach(system.games[0].clone());
         let (emit, _said) = events();
         assert_eq!(start(&req, &gone, &system, emit).err(), Some(StartError::Open));
         assert!(ports_are_free(&req));
+    }
+
+    #[test]
+    fn a_game_started_while_the_questions_are_open_stops_the_launch() {
+        let dir = game_dir();
+        let wtf = dir.path().join("WTF").join("ForeverLauncher.wtf");
+        fs::create_dir_all(wtf.parent().unwrap()).unwrap();
+        fs::write(&wtf, "SET portal \"the old one\"\r\n").unwrap();
+        let mut system = FakeSystem::new();
+        let req = request(dir.path());
+        let decision = preflight(&req, &system).unwrap();
+        assert_eq!(decision, Decision::Launch);
+
+        // "Play anyway?" is open, and the game is started meanwhile: one copy, then two
+        let game = |pid| GameProcess {
+            pid,
+            path: String::new(),
+        };
+        for (games, refused) in [
+            (vec![game(4242)], StartError::Check(STARTED_MEANWHILE.to_string())),
+            (vec![game(4242), game(4243)], StartError::SeveralGames(2)),
+        ] {
+            system.games = games;
+            let (emit, _said) = events();
+            assert_eq!(start(&req, &decision, &system, emit).err(), Some(refused));
+            // nothing changed: no port opened, the WTF as it was, no game started
+            assert!(ports_are_free(&req));
+            assert_eq!(fs::read_to_string(&wtf).unwrap(), "SET portal \"the old one\"\r\n");
+            assert_eq!(system.launched(), 0);
+        }
+    }
+
+    #[test]
+    fn a_game_that_exits_while_the_questions_are_open_is_not_attached() {
+        let dir = game_dir();
+        let mut game = StandIn::start(1);
+        let mut system = FakeSystem::new();
+        system.games = vec![GameProcess {
+            pid: game.pid(),
+            path: String::new(),
+        }];
+        let req = request(dir.path());
+        let decision = preflight(&req, &system).unwrap();
+        assert_eq!(decision, Decision::Attach(system.games[0].clone()));
+
+        // "Attach?" is open, and a second copy is started: the refusal of `preflight`
+        let other = GameProcess {
+            pid: 0xFFFF_FFF0,
+            path: String::new(),
+        };
+        system.games.push(other.clone());
+        let (emit, _said) = events();
+        assert_eq!(
+            start(&req, &decision, &system, emit).err(),
+            Some(StartError::SeveralGames(2))
+        );
+        assert!(ports_are_free(&req));
+
+        // "Attach?" is open, and the game exits (and perhaps another copy is started)
+        game.kill();
+        for games in [vec![], vec![other]] {
+            system.games = games;
+            let (emit, _said) = events();
+            assert_eq!(
+                start(&req, &decision, &system, emit).err(),
+                Some(StartError::Check(GAME_GONE.to_string()))
+            );
+            assert!(ports_are_free(&req));
+        }
+        assert!(!dir.path().join("WTF").exists());
+        assert_eq!(system.launched(), 0);
     }
 
     #[test]

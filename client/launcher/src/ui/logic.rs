@@ -1,5 +1,5 @@
 //! What the window shows: the status line for a check result, a failed start and a session event; what the
-//! close button does; the Resolution list. No window is needed for any of it.
+//! close button does; when a failed save is told; the Resolution list. No window is needed for any of it.
 
 use crate::check::Status;
 use crate::keys::GameProcess;
@@ -126,6 +126,24 @@ pub fn attach_question(game: &GameProcess) -> String {
 pub const EXIT_QUESTION: &str = "The game is still running.\n\nIf the launcher exits, the login relay and the key \
                                  watcher stop. The game keeps running, but you cannot log in again until the launcher \
                                  runs again and attaches to it.\n\nExit the launcher?";
+
+/// Whether a failed save is told in a message box. The status line alone is not enough: the next status check
+/// overwrites it at once. Each failure is told once: the edit timer saves after every pause in typing, and the same
+/// error again stays quiet. `told` is the last failure told, `error` this save's (`None`: it worked, which forgets
+/// the last one, so a later failure is told again).
+pub fn tell_save_error(told: &mut Option<String>, error: Option<&str>) -> bool {
+    match error {
+        None => {
+            *told = None;
+            false
+        }
+        Some(text) if told.as_deref() == Some(text) => false,
+        Some(text) => {
+            *told = Some(text.to_string());
+            true
+        }
+    }
+}
 
 /// The dot's colour as a COLORREF (0x00BBGGRR).
 pub fn dot_color(dot: Dot) -> u32 {
@@ -380,6 +398,16 @@ mod tests {
         assert_eq!(tray_tip(false), "WoW Forever Launcher");
         assert!(tray_tip(true).contains("the game is running"));
         assert!(tray_tip(true).len() < 128 && CHECKING.starts_with("Checking"));
+    }
+
+    #[test]
+    fn a_failed_save_is_told_once_per_distinct_failure() {
+        let mut told = None;
+        assert!(tell_save_error(&mut told, Some("access denied"))); // the first failure
+        assert!(!tell_save_error(&mut told, Some("access denied"))); // the same again: quiet
+        assert!(tell_save_error(&mut told, Some("disk full"))); // a different one
+        assert!(!tell_save_error(&mut told, None)); // a save that works: forgotten
+        assert!(tell_save_error(&mut told, Some("disk full"))); // so the same failure is told again
     }
 
     #[test]

@@ -145,6 +145,10 @@ struct App {
     close_pending: Cell<bool>,
     /// An elevated helper runs (its UAC prompt may be open).
     helper_running: Cell<bool>,
+    /// The last failed save that a message box told (see `logic::tell_save_error`).
+    save_error: RefCell<Option<String>>,
+    /// The window is being destroyed: its controls read blank from now on, so nothing is saved from them.
+    closed: Cell<bool>,
 }
 
 /// The exe's icon (resource 1 of launcher.rc); none in a test build.
@@ -223,6 +227,8 @@ impl App {
             pending: RefCell::new(None),
             close_pending: Cell::new(false),
             helper_running: Cell::new(false),
+            save_error: RefCell::new(None),
+            closed: Cell::new(false),
         }
     }
 
@@ -407,6 +413,10 @@ impl App {
 
     /// Every change is saved at once. A changed server or port asks for a new status check.
     fn commit_edits(&self) {
+        if self.closed.get() {
+            // the controls of a destroyed window read blank: saving them would wipe settings.ini
+            return;
+        }
         let old = self.settings.borrow().clone();
         let new = self.read_controls();
         if new == old {
@@ -433,13 +443,18 @@ impl App {
         self.commit_edits();
     }
 
+    /// A failed save shows on the status line and, once per distinct failure, in a message box: the next status
+    /// check overwrites the status line at once.
     fn save(&self) {
         let result = self.settings.borrow().save(&self.settings_path);
-        if let Err(e) = result {
-            self.set_view(StatusView::new(
-                Dot::Amber,
-                format!("The settings could not be saved: {e}"),
-            ));
+        let error = result.err().map(|e| format!("The settings could not be saved: {e}"));
+        let tell = logic::tell_save_error(&mut self.save_error.borrow_mut(), error.as_deref());
+        // both borrows ended with their statements: the message box runs its own message loop (rule 2 of Task 13)
+        if let Some(text) = error {
+            self.set_view(StatusView::new(Dot::Amber, text.clone()));
+            if tell {
+                self.message(&text, MB_ICONWARNING);
+            }
         }
     }
 
@@ -631,12 +646,16 @@ impl App {
 
     /// Ends the launcher. While the game runs it asks first: the relay and the key watcher stop with it.
     /// `DestroyWindow` is the last thing done here, and nothing else destroys the main window (rule 3 of Task 13).
+    /// After it, calls on the controls do nothing, which is harmless, with one exception: the controls read blank,
+    /// and saving them would wipe settings.ini. So `closed` is set just before it, and `commit_edits` (the only way
+    /// the controls are saved) does nothing from then on, also in a handler that returns from a message box later.
     fn exit(&self) {
         let game_running = self.session.borrow().is_some();
         if game_running && self.message(logic::EXIT_QUESTION, MB_YESNO | MB_ICONWARNING) != IDYES {
             return;
         }
         self.flush_edits();
+        self.closed.set(true);
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }

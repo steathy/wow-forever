@@ -239,7 +239,13 @@ pub fn import(der: &[u8], store: Store) -> Result<(), CaError> {
 /// The elevated task `--trust-ca <file> <sha256>`: reads the file once, checks those bytes, imports those
 /// bytes. The file cannot be swapped between the check and the import.
 pub fn run(file: &Path, sha256: &str) -> i32 {
-    match check_file(file, sha256).and_then(|der| import(&der, Store::LocalMachineRoot)) {
+    run_into(file, sha256, Store::LocalMachineRoot)
+}
+
+/// `run` with the store as a parameter. The tests use `Store::Memory`, so that a check that wrongly passed would
+/// still put no test CA into LocalMachine\Root.
+fn run_into(file: &Path, sha256: &str, store: Store) -> i32 {
+    match check_file(file, sha256).and_then(|der| import(&der, store)) {
         Ok(()) => EXIT_OK,
         Err(error) => exit_code(&error),
     }
@@ -462,18 +468,30 @@ mod tests {
 
     #[test]
     fn the_helper_refuses_before_it_imports() {
-        // only input that fails a check: `run` with a passing certificate would import into LocalMachine\Root
+        // into a store in memory only: even a check that wrongly passed could not reach LocalMachine\Root
         let dir = TempDir::new();
         let good = dir.path().join("good.crt");
         fs::write(&good, pem(GOOD, "\n")).unwrap();
-        assert_eq!(run(&good, EXTRA_SHA256), EXIT_CA_FINGERPRINT);
+        assert_eq!(run_into(&good, EXTRA_SHA256, Store::Memory), EXIT_CA_FINGERPRINT);
         let not_ca = dir.path().join("not-ca.crt");
         fs::write(&not_ca, der(NOT_CA)).unwrap();
-        assert_eq!(run(&not_ca, NOT_CA_SHA256), EXIT_CA_NOT_CA);
+        assert_eq!(run_into(&not_ca, NOT_CA_SHA256, Store::Memory), EXIT_CA_NOT_CA);
         let extra = dir.path().join("extra.crt");
         fs::write(&extra, der(EXTRA)).unwrap();
-        assert_eq!(run(&extra, EXTRA_SHA256), EXIT_CA_WRONG_CONSTRAINTS);
-        assert_eq!(run(&dir.path().join("missing.crt"), GOOD_SHA256), EXIT_CA_READ);
+        assert_eq!(run_into(&extra, EXTRA_SHA256, Store::Memory), EXIT_CA_WRONG_CONSTRAINTS);
+        assert_eq!(
+            run_into(&dir.path().join("missing.crt"), GOOD_SHA256, Store::Memory),
+            EXIT_CA_READ
+        );
+    }
+
+    #[test]
+    fn the_helper_imports_a_certificate_that_passes() {
+        // into a store in memory: no test imports into a real store
+        let dir = TempDir::new();
+        let good = dir.path().join("good.crt");
+        fs::write(&good, pem(GOOD, "\n")).unwrap();
+        assert_eq!(run_into(&good, GOOD_SHA256, Store::Memory), EXIT_OK);
     }
 
     #[test]
