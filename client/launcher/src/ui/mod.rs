@@ -15,30 +15,36 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    GetStockObject, GetSysColor, GetSysColorBrush, GetTextMetricsW, InvalidateRect, SelectObject, SetBkMode,
-    SetTextColor, COLOR_3DFACE, COLOR_WINDOWTEXT, DRAW_TEXT_FORMAT, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, DT_WORDBREAK, HDC, HFONT, NULL_PEN, PAINTSTRUCT, TEXTMETRICW, TRANSPARENT,
+    BeginPaint, CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetDC,
+    GetStockObject, GetSysColor, GetSysColorBrush, GetTextMetricsW, InvalidateRect, ReleaseDC, ScreenToClient,
+    SelectObject, SetBkMode, SetTextColor, COLOR_3DFACE, COLOR_WINDOWTEXT, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HDC, HFONT, NULL_PEN, PAINTSTRUCT, TEXTMETRICW,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX};
+use windows::Win32::UI::Controls::{
+    InitCommonControlsEx, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, INITCOMMONCONTROLSEX_ICC,
+    TOOLTIPS_CLASSW, TTDT_AUTOPOP, TTF_SUBCLASS, TTM_ACTIVATE, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_POP,
+    TTM_SETDELAYTIME, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetAncestor, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsDialogMessageW, KillTimer,
-    LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CW_USEDEFAULT,
-    GA_ROOT, GWLP_USERDATA, HICON, IDC_ARROW, IDYES, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_ICONWARNING, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG, NONCLIENTMETRICSW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    GetAncestor, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
+    IsDialogMessageW, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, CW_USEDEFAULT, GA_ROOT, GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND, IDYES, IMAGE_ICON,
+    LR_DEFAULTSIZE, LR_SHARED, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_YESNO, MESSAGEBOX_RESULT,
+    MESSAGEBOX_STYLE, MSG, NONCLIENTMETRICSW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONUP,
+    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
 };
 
 use self::layout::{
@@ -66,6 +72,11 @@ const TIMER_EDIT: usize = 1;
 /// The timer that retries the tray icon (`logic::tray_retry`).
 const TIMER_TRAY: usize = 2;
 const EDIT_DELAY_MS: u32 = 500;
+/// How the status text is painted (and measured): wrapped at words, `&` shown as it is.
+const STATUS_FORMAT: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_NOPREFIX.0);
+/// The status tooltip's one tool, and its widest line (96-DPI pixels).
+const TOOL_ID: usize = 1;
+const TOOLTIP_WIDTH: i32 = 400;
 /// SystemParametersInfo's SPI_GETNONCLIENTMETRICS.
 const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
 // Colours as COLORREF (0x00BBGGRR): the header band is the icon's dark blue (24, 32, 48).
@@ -157,6 +168,12 @@ struct App {
     tray_tries: Cell<u32>,
     /// The Trust CA dialog's own font after it moved to a monitor with another DPI (null until then).
     dialog_font: Cell<HFONT>,
+    /// What the status line paints: the view's text, or its start and `logic::DETAILS` when it does not fit.
+    status_shown: RefCell<String>,
+    /// The status text was cut: the tooltip, the hand cursor and the click show the whole text.
+    status_cut: Cell<bool>,
+    /// The status line's tooltip (null if it could not be created: the click still shows the whole text).
+    tooltip: Cell<HWND>,
 }
 
 /// The exe's icon (resource 1 of launcher.rc); none in a test build.
@@ -194,6 +211,18 @@ unsafe fn draw_text(hdc: HDC, text: &str, mut rect: RECT, format: DRAW_TEXT_FORM
     if !units.is_empty() {
         DrawTextW(hdc, &mut units, &mut rect, format);
     }
+}
+
+/// Whether `text` fits in `rect` as the status line paints it: measured with the paint flags plus `DT_CALCRECT`,
+/// which lowers the rectangle for every line and widens it for a word that cannot be broken.
+unsafe fn text_fits(hdc: HDC, text: &str, rect: RECT) -> bool {
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    if units.is_empty() {
+        return true;
+    }
+    let mut measured = rect;
+    DrawTextW(hdc, &mut units, &mut measured, STATUS_FORMAT | DT_CALCRECT);
+    measured.right <= rect.right && measured.bottom <= rect.bottom
 }
 
 /// The status line's rectangle (dot and text) for this DPI.
@@ -241,6 +270,9 @@ impl App {
             read_error: read_error.map(|e| logic::settings_unreadable(&e.to_string())),
             tray_tries: Cell::new(0),
             dialog_font: Cell::new(HFONT::default()),
+            status_shown: RefCell::new(String::new()),
+            status_cut: Cell::new(false),
+            tooltip: Cell::new(HWND::default()),
         }
     }
 
@@ -252,6 +284,7 @@ impl App {
         }
         controls::limit_text(self.hwnd, ID_LOGIN_PORT, 5);
         controls::limit_text(self.hwnd, ID_REST_PORT, 5);
+        self.create_tooltip();
         self.apply_dpi(GetDpiForWindow(self.hwnd), None);
         // the tray icon first: a message box below never appears without it (a --tray start shows no window)
         self.add_tray_icon();
@@ -309,6 +342,7 @@ impl App {
         for item in layout::ITEMS {
             controls::place(self.hwnd, item, dpi, body);
         }
+        self.fit_status_text(); // the new font and size: fitted again (and the tooltip's rectangle)
         if !old_body.0.is_null() {
             let _ = DeleteObject(old_body);
             let _ = DeleteObject(old_header);
@@ -331,6 +365,142 @@ impl App {
             }
         }
         self.invalidate(None);
+    }
+
+    /// The status text's rectangle on `hdc`, with the body font selected. The first line's vertical centre is the
+    /// dot's at every DPI: the line height is measured on this DC; a long message wraps to a second line below.
+    unsafe fn status_text_rect(&self, hdc: HDC) -> RECT {
+        let dpi = self.dpi.get();
+        let mut metrics = TEXTMETRICW::default();
+        let measured = GetTextMetricsW(hdc, &mut metrics).as_bool() && metrics.tmHeight > 0;
+        let line_height = if measured {
+            metrics.tmHeight
+        } else {
+            layout::scale(16, dpi) // the dialog font's usual line
+        };
+        let (x, y, w, h) = layout::STATUS_TEXT;
+        RECT {
+            left: layout::scale(x, dpi),
+            top: layout::text_top(dpi, line_height),
+            right: layout::scale(x + w, dpi),
+            bottom: layout::scale(y + h, dpi),
+        }
+    }
+
+    /// Fits the view's text into the status line's two lines, measured exactly as it is painted (the body font, the
+    /// paint rectangle and flags), and sets the tooltip: on, with the whole text, only when the text was cut.
+    fn fit_status_text(&self) {
+        let full = self.view.borrow().text.clone();
+        let (shown, cut) = unsafe {
+            let hdc = GetDC(self.hwnd);
+            let previous = SelectObject(hdc, self.body_font.get());
+            let rect = self.status_text_rect(hdc);
+            let fitted = logic::fit_status(&full, &|candidate: &str| text_fits(hdc, candidate, rect));
+            SelectObject(hdc, previous);
+            ReleaseDC(self.hwnd, hdc);
+            fitted
+        };
+        *self.status_shown.borrow_mut() = shown;
+        self.status_cut.set(cut);
+        unsafe { self.update_tooltip(&full, cut) };
+    }
+
+    /// The tooltip over the status line (dot and text). If it cannot be created, the click still shows the text.
+    unsafe fn create_tooltip(&self) {
+        let instance = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
+        let created = CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_POPUP.0 | TTS_ALWAYSTIP | TTS_NOPREFIX),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            self.hwnd,
+            None,
+            instance,
+            None,
+        );
+        let Ok(tip) = created else { return };
+        self.tooltip.set(tip);
+        let mut text = wide("");
+        let info = self.tool_info(&mut text);
+        SendMessageW(
+            tip,
+            TTM_ADDTOOLW,
+            WPARAM(0),
+            LPARAM(&info as *const TTTOOLINFOW as isize),
+        );
+        SendMessageW(tip, TTM_SETDELAYTIME, WPARAM(TTDT_AUTOPOP as usize), LPARAM(32767)); // as long as allowed
+        SendMessageW(tip, TTM_ACTIVATE, WPARAM(0), LPARAM(0));
+    }
+
+    /// The status line's tool: the dot and the text, with `text` as its tip.
+    fn tool_info(&self, text: &mut [u16]) -> TTTOOLINFOW {
+        TTTOOLINFOW {
+            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+            uFlags: TTF_SUBCLASS,
+            hwnd: self.hwnd,
+            uId: TOOL_ID,
+            rect: status_rect(self.dpi.get()),
+            lpszText: PWSTR(text.as_mut_ptr()),
+            ..Default::default()
+        }
+    }
+
+    /// The tooltip's text, rectangle and width for the current text and DPI; active only when the text was cut.
+    unsafe fn update_tooltip(&self, full: &str, cut: bool) {
+        let tip = self.tooltip.get();
+        if tip.0.is_null() {
+            return;
+        }
+        let mut text = wide(full);
+        let info = self.tool_info(&mut text);
+        let info = LPARAM(&info as *const TTTOOLINFOW as isize);
+        SendMessageW(tip, TTM_NEWTOOLRECTW, WPARAM(0), info);
+        SendMessageW(tip, TTM_UPDATETIPTEXTW, WPARAM(0), info);
+        let width = layout::scale(TOOLTIP_WIDTH, self.dpi.get());
+        SendMessageW(tip, TTM_SETMAXTIPWIDTH, WPARAM(0), LPARAM(width as isize));
+        SendMessageW(tip, TTM_ACTIVATE, WPARAM(cut as usize), LPARAM(0));
+    }
+
+    /// Whether `point` (client pixels) is on a status line whose text was cut.
+    fn on_cut_status(&self, x: i32, y: i32) -> bool {
+        let rect = status_rect(self.dpi.get());
+        self.status_cut.get() && x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+    }
+
+    /// The mouse is over the window: the hand over a cut status line. True when this set the cursor.
+    fn set_status_cursor(&self) -> bool {
+        unsafe {
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point).is_err() || !ScreenToClient(self.hwnd, &mut point).as_bool() {
+                return false;
+            }
+            if !self.on_cut_status(point.x, point.y) {
+                return false;
+            }
+            SetCursor(LoadCursorW(None, IDC_HAND).unwrap_or_default());
+            true
+        }
+    }
+
+    /// A click on a cut status line: the tooltip goes, and a message box shows the whole text (Ctrl+C copies it).
+    fn click(&self, x: i32, y: i32) {
+        if !self.on_cut_status(x, y) {
+            return;
+        }
+        unsafe {
+            SendMessageW(self.tooltip.get(), TTM_POP, WPARAM(0), LPARAM(0));
+        }
+        let view = self.view.borrow().clone(); // no borrow lives on into the message box's own message loop
+        let style = if logic::details_warn(view.dot) {
+            MB_ICONWARNING
+        } else {
+            MB_ICONINFORMATION
+        };
+        self.message(&view.text, style);
     }
 
     fn invalidate(&self, rect: Option<RECT>) {
@@ -396,19 +566,9 @@ impl App {
         SelectObject(hdc, previous_brush);
         let _ = DeleteObject(dot);
         SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-        // the first line's vertical centre is the dot's at every DPI: the line height is measured on this DC, with
-        // the status text's font (the body font) selected; a long message wraps to a second line below
-        let mut metrics = TEXTMETRICW::default();
-        let measured = GetTextMetricsW(hdc, &mut metrics).as_bool() && metrics.tmHeight > 0;
-        let line_height = if measured { metrics.tmHeight } else { scale(16) }; // the dialog font's usual line
-        let (x, y, w, h) = layout::STATUS_TEXT;
-        let text = RECT {
-            left: scale(x),
-            top: layout::text_top(dpi, line_height),
-            right: scale(x + w),
-            bottom: scale(y + h),
-        };
-        draw_text(hdc, &view.text, text, DT_WORDBREAK | DT_NOPREFIX);
+        // the body font is selected: the text is painted in the rectangle it was fitted to (fit_status_text)
+        let shown = self.status_shown.borrow().clone();
+        draw_text(hdc, &shown, self.status_text_rect(hdc), STATUS_FORMAT);
 
         SelectObject(hdc, previous_font);
         let _ = EndPaint(self.hwnd, &ps);
@@ -585,6 +745,7 @@ impl App {
     fn set_view(&self, view: StatusView) {
         controls::set_text(self.hwnd, ID_PLAY, logic::button_label(view.fix));
         *self.view.borrow_mut() = view;
+        self.fit_status_text();
         self.invalidate(Some(status_rect(self.dpi.get())));
     }
 
@@ -758,6 +919,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_COMMAND => app.on_command((wparam.0 & 0xFFFF) as i32, ((wparam.0 >> 16) & 0xFFFF) as u32),
         WM_TIMER if wparam.0 == TIMER_EDIT => app.flush_edits(),
         WM_TIMER if wparam.0 == TIMER_TRAY => app.retry_tray(),
+        WM_SETCURSOR if app.set_status_cursor() => return LRESULT(1),
+        WM_LBUTTONUP => app.click(
+            (lparam.0 & 0xFFFF) as i16 as i32,
+            ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+        ),
         WM_PAINT => app.paint(),
         WM_DPICHANGED => {
             let suggested = *(lparam.0 as *const RECT);
@@ -820,7 +986,7 @@ pub fn run(start_hidden: bool) -> i32 {
         set_panic_hook();
         let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_STANDARD_CLASSES,
+            dwICC: INITCOMMONCONTROLSEX_ICC(ICC_STANDARD_CLASSES.0 | ICC_TAB_CLASSES.0), // tab classes: the tooltip
         });
         let instance = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
         let icon = load_icon();
@@ -873,5 +1039,44 @@ pub fn run(start_hidden: bool) -> i32 {
             drop(Box::from_raw(app));
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
+
+    #[test]
+    fn the_status_text_is_measured_as_painted_and_a_word_wider_than_the_box_does_not_fit() {
+        unsafe {
+            let hdc = CreateCompatibleDC(None); // offscreen: no window needed
+            let (font, title) = make_fonts(96);
+            let previous = SelectObject(hdc, font);
+            let (_, _, w, h) = layout::STATUS_TEXT;
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            let ready = "Ready: the portal points at this PC and the server's certificate is trusted.";
+            assert!(text_fits(hdc, ready, rect));
+            // the review's case: a file name of `A&` pairs is one word, wider than the box; with DT_NOPREFIX each `&`
+            // is a character, and DT_CALCRECT widens the rectangle for it, so the width check catches it
+            let named = format!(
+                "Port 1119 on 127.0.0.1 is in use by {}B.exe (pid 4321)",
+                "A&".repeat(36)
+            );
+            assert!(!text_fits(hdc, &named, rect));
+            let (shown, cut) = logic::fit_status(&named, &|candidate: &str| text_fits(hdc, candidate, rect));
+            assert!(cut && shown.ends_with(logic::DETAILS), "{shown}");
+            assert!(text_fits(hdc, &shown, rect), "{shown}");
+            assert!(shown.starts_with("Port 1119 on 127.0.0.1"), "{shown}"); // cut before the long word, at a space
+            SelectObject(hdc, previous);
+            let _ = DeleteObject(font);
+            let _ = DeleteObject(title);
+            let _ = DeleteDC(hdc);
+        }
     }
 }

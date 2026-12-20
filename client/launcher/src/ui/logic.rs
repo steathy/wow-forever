@@ -64,6 +64,51 @@ pub fn button_plays(fix: Fix) -> bool {
 /// Shown while a check runs.
 pub const CHECKING: &str = "Checking…";
 
+/// What a status text that does not fit in its two lines ends with.
+pub const DETAILS: &str = "… (click for details)";
+
+/// What the status line paints, and whether the text was cut: the whole text when it fits; otherwise the longest
+/// start of it, cut at a space (or inside a word that is longer than the box), followed by `DETAILS`. `fits` measures
+/// a candidate exactly as it would be painted. A longer start never fits where a shorter one does not, so the cut is
+/// found by halving.
+pub fn fit_status(text: &str, fits: &dyn Fn(&str) -> bool) -> (String, bool) {
+    if text.is_empty() || fits(text) {
+        return (text.to_string(), false);
+    }
+    let with = |end: usize| format!("{}{DETAILS}", text[..end].trim_end());
+    // the last of these cut positions (rising) at which the start, with DETAILS, still fits
+    let longest = |cuts: &[usize]| -> Option<usize> {
+        let (mut fitting, mut too_long) = (0usize, cuts.len()); // cuts[..fitting] fit, cuts[too_long..] do not
+        while fitting < too_long {
+            let middle = (fitting + too_long) / 2;
+            if fits(&with(cuts[middle])) {
+                fitting = middle + 1;
+            } else {
+                too_long = middle;
+            }
+        }
+        fitting.checked_sub(1).map(|i| cuts[i])
+    };
+    let spaces: Vec<usize> = text
+        .char_indices()
+        .filter(|&(i, c)| i > 0 && c.is_whitespace())
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(end) = longest(&spaces) {
+        return (with(end), true);
+    }
+    let characters: Vec<usize> = text.char_indices().map(|(i, _)| i).filter(|&i| i > 0).collect();
+    match longest(&characters) {
+        Some(end) => (with(end), true),
+        None => (DETAILS.to_string(), true),
+    }
+}
+
+/// The message box with a status line's whole text warns for a red or amber dot, and informs otherwise.
+pub fn details_warn(dot: Dot) -> bool {
+    matches!(dot, Dot::Red | Dot::Amber)
+}
+
 pub fn view_of_status(status: &Status) -> StatusView {
     let (dot, fix) = match status {
         Status::Ready => (Dot::Green, Fix::None),
@@ -516,6 +561,46 @@ mod tests {
             dialog_failed("Not enough memory. (os error 8)"),
             "The Trust CA window could not be opened: Not enough memory. (os error 8)."
         );
+    }
+
+    #[test]
+    fn a_text_that_fits_is_painted_whole() {
+        let fits = |s: &str| s.chars().count() <= 30;
+        assert_eq!(fit_status("short", &fits), ("short".to_string(), false));
+        assert_eq!(fit_status("", &fits), (String::new(), false));
+    }
+
+    #[test]
+    fn a_long_text_is_cut_at_a_space_and_says_how_to_see_the_rest() {
+        let fits = |s: &str| s.chars().count() <= 30; // DETAILS takes 21 characters: 9 are left for the text
+        assert_eq!(
+            fit_status("alpha beta gamma delta epsilon zeta eta theta", &fits),
+            ("alpha… (click for details)".to_string(), true)
+        );
+        let wider = |s: &str| s.chars().count() <= 40;
+        assert_eq!(
+            fit_status("alpha beta gamma delta epsilon zeta eta theta", &wider),
+            ("alpha beta gamma… (click for details)".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn a_word_longer_than_the_box_is_cut_inside() {
+        let fits = |s: &str| s.chars().count() <= 30;
+        assert_eq!(
+            fit_status("abcdefghijklmnopqrstuvwxyz0123456789", &fits),
+            ("abcdefghi… (click for details)".to_string(), true)
+        );
+        assert_eq!(
+            fit_status("abcdefghijklmnopqrstuvwxyz0123456789", &|_: &str| false),
+            (DETAILS.to_string(), true)
+        );
+    }
+
+    #[test]
+    fn the_details_box_warns_for_red_and_amber() {
+        assert!(details_warn(Dot::Red) && details_warn(Dot::Amber));
+        assert!(!details_warn(Dot::Green) && !details_warn(Dot::Grey));
     }
 
     #[test]
