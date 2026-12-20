@@ -73,7 +73,7 @@ pub fn write_launcher_wtf(game_dir: &Path, portal: &str, mode: DisplayMode) -> i
     };
     apply(&mut lines, portal, mode, FULLSCREEN_RESOLUTION);
     fs::create_dir_all(&dir)?;
-    fs::write(&target, lines.join("\r\n") + "\r\n")
+    crate::winutil::write_replacing(&target, (lines.join("\r\n") + "\r\n").as_bytes())
 }
 
 #[cfg(test)]

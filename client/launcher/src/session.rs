@@ -196,6 +196,10 @@ pub fn start(
     system: &dyn System,
     on_event: Box<dyn Fn(Event) + Send>,
 ) -> Result<Session, StartError> {
+    // `start` is public: the server ports get the preflight's rule again, so that the conversion below never wraps
+    if !check::port_ok(req.login_port) || !check::port_ok(req.rest_port) {
+        return Err(StartError::Check(check::PORTS_MESSAGE.to_string()));
+    }
     // Play's questions may stay open for any time after `preflight`: look at the running games again, by the same
     // rule, before anything is bound or written. Launch only when none runs; attach only to the game that runs.
     let games = system.games();
@@ -214,7 +218,7 @@ pub fn start(
         Route {
             local_port: req.local_login_port,
             server: server.clone(),
-            server_port: req.login_port as u16,
+            server_port: req.login_port as u16, // 1-65535: checked at the top
         },
         Route {
             local_port: req.local_rest_port,
@@ -1035,6 +1039,25 @@ mod tests {
         assert!(system.wait_for_keys(vec![hex(&test_key())])); // the stand-in itself reads the server key
         session.stop(); // the launcher stops the session: relay down, the game keeps running
         assert!(ports_are_free(&req));
+    }
+
+    #[test]
+    fn start_refuses_server_ports_outside_1_to_65535() {
+        let dir = game_dir();
+        let system = FakeSystem::new();
+        for (login_port, rest_port) in [(70000, 8081), (1119, 0), (65536, 65536)] {
+            let mut req = request(dir.path());
+            req.login_port = login_port;
+            req.rest_port = rest_port;
+            let (emit, _said) = events();
+            assert_eq!(
+                start(&req, &Decision::Launch, &system, emit).err(),
+                Some(StartError::Check(check::PORTS_MESSAGE.to_string())),
+                "{login_port} {rest_port}"
+            );
+            assert!(ports_are_free(&req)); // nothing was bound
+        }
+        assert_eq!(system.launched(), 0);
     }
 
     #[test]

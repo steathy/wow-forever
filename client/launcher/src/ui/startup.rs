@@ -5,11 +5,9 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
-use windows::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
-};
+use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER};
 
-use crate::winutil::{from_wide, wide};
+use crate::winutil::{reg_string, wide};
 
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const VALUE: &str = "WoWForeverLauncher";
@@ -21,27 +19,10 @@ pub fn command(exe: &Path) -> String {
     format!("\"{}\" --tray", exe.display())
 }
 
-/// A string value under HKEY_CURRENT_USER, or `None` when it does not exist.
+/// A string value under HKEY_CURRENT_USER (`REG_SZ` or `REG_EXPAND_SZ`, any length), or `None` when it does not
+/// exist.
 pub fn read(key: &str, value: &str) -> Option<String> {
-    let (key, value) = (wide(key), wide(value));
-    let mut buf = [0u16; 1024];
-    let mut size = std::mem::size_of_val(&buf) as u32; // in bytes
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key.as_ptr()),
-            PCWSTR(value.as_ptr()),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr() as *mut c_void),
-            Some(&mut size),
-        )
-    };
-    if status.is_ok() {
-        Some(from_wide(&buf))
-    } else {
-        None
-    }
+    reg_string(HKEY_CURRENT_USER, key, value)
 }
 
 /// Writes a string value under HKEY_CURRENT_USER (the key is created when it is missing).

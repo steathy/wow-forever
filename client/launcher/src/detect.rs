@@ -7,9 +7,9 @@ use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{
     GetDriveTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW, GetLogicalDrives, VerQueryValueW, VS_FIXEDFILEINFO,
 };
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
-use crate::winutil::{from_wide, wide, wide_os};
+use crate::winutil::{from_wide, reg_string, wide, wide_os};
 
 /// `GetDriveTypeW`'s answer for a hard disk.
 const DRIVE_FIXED: u32 = 3;
@@ -100,25 +100,11 @@ pub fn find() -> Option<PathBuf> {
 
 /// `HKLM\SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft`, value `InstallPath`.
 pub fn registry_install_path() -> Option<PathBuf> {
-    let key = wide(r"SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft");
-    let value = wide("InstallPath");
-    let mut buf = [0u16; 1024];
-    let mut size = std::mem::size_of_val(&buf) as u32; // in bytes
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(key.as_ptr()),
-            PCWSTR(value.as_ptr()),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr() as *mut c_void),
-            Some(&mut size),
-        )
-    };
-    if status.is_err() {
-        return None;
-    }
-    let path = from_wide(&buf);
+    let path = reg_string(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft",
+        "InstallPath",
+    )?;
     if path.is_empty() {
         None
     } else {

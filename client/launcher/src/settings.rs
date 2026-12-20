@@ -105,11 +105,11 @@ impl Settings {
                 "login_port" => s.login_port = value.parse().unwrap_or(s.login_port),
                 "rest_port" => s.rest_port = value.parse().unwrap_or(s.rest_port),
                 "display" => {
-                    s.display = if value.eq_ignore_ascii_case("fullscreen") {
-                        Display::Fullscreen
-                    } else {
-                        Display::Windowed
-                    }
+                    if value.eq_ignore_ascii_case("fullscreen") {
+                        s.display = Display::Fullscreen;
+                    } else if value.eq_ignore_ascii_case("windowed") {
+                        s.display = Display::Windowed;
+                    } // any other value keeps the current one, as the other keys do
                 }
                 "resolution" => s.resolution = Resolution::parse(value).unwrap_or(s.resolution),
                 "tray_on_close" => s.tray_on_close = value == "1",
@@ -160,9 +160,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let temp = path.with_extension("ini.tmp");
-        fs::write(&temp, self.to_ini())?;
-        fs::rename(&temp, path)
+        crate::winutil::write_replacing(path, self.to_ini().as_bytes())
     }
 
     /// `%APPDATA%\WoWForeverLauncher\settings.ini`
@@ -247,6 +245,19 @@ mod tests {
         assert_eq!(s.rest_port, 0); // a number: kept, Play refuses it
         assert_eq!(s.resolution, Resolution::System);
         assert_eq!(s.display, Display::Fullscreen);
+    }
+
+    #[test]
+    fn an_unknown_display_value_keeps_the_current_one() {
+        assert_eq!(
+            Settings::parse("display=fullscreen\r\ndisplay=maximised\r\n").display,
+            Display::Fullscreen
+        );
+        assert_eq!(Settings::parse("display=big\r\n").display, Display::Windowed); // the default stays
+        assert_eq!(
+            Settings::parse("display=Fullscreen\r\ndisplay=WINDOWED\r\n").display,
+            Display::Windowed
+        );
     }
 
     #[test]
