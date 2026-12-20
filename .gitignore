@@ -12,3 +12,5 @@ certs/
 *.crt
 *.partial
 /out/
+# Rust build output of the launcher
+client/launcher/target/

@@ -1,0 +1,29 @@
+// Resources of WoWForeverLauncher.exe: the icon, the application manifest and the version block.
+#pragma code_page(65001)
+
+1 ICON "assets/launcher.ico"
+1 24 "launcher.manifest"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "WoW Forever Launcher"
+      VALUE "ProductName", "WoW Forever Launcher"
+      VALUE "FileVersion", "0.1.0"
+      VALUE "ProductVersion", "0.1.0"
+      VALUE "OriginalFilename", "WoWForeverLauncher.exe"
+      VALUE "LegalCopyright", "GPL-2.0-or-later"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 0x04B0
+  END
+END
