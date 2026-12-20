@@ -1,0 +1,1008 @@
+//! One play session: the checks before it, the relay, the game start or attach, and the key watcher.
+
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::keys::{self, GameProcess, Memory, ProcessMemory, Scanner, TableState};
+use crate::relay::{Relay, RelayError, Route};
+use crate::settings::{Display, Resolution, Settings};
+use crate::wtf::{self, DisplayMode};
+use crate::{check, detect};
+
+/// No table known: scan this often.
+const SCAN_EVERY: Duration = Duration::from_secs(3);
+/// After each new relay connection (a login started): scan without the 3 s wait for this long.
+const BURST: Duration = Duration::from_secs(20);
+const PAUSE_IN_BURST_MS: u32 = 100;
+const PAUSE_MS: u32 = 500;
+
+/// What a session needs from the PC. The tests replace it: fixed name resolution, a stand-in for the game.
+pub trait System {
+    fn resolve_ipv4(&self, name: &str) -> Vec<Ipv4Addr>;
+    /// Every running Wow.exe.
+    fn games(&self) -> Vec<GameProcess>;
+    /// Starts `Wow.exe -config ForeverLauncher.wtf` in the game folder; the process id.
+    fn launch(&self, game_dir: &Path) -> Result<u32, String>;
+}
+
+pub struct RealSystem;
+
+impl System for RealSystem {
+    fn resolve_ipv4(&self, name: &str) -> Vec<Ipv4Addr> {
+        crate::relay::resolve_ipv4(name)
+    }
+
+    fn games(&self) -> Vec<GameProcess> {
+        keys::find_games()
+    }
+
+    fn launch(&self, game_dir: &Path) -> Result<u32, String> {
+        Command::new(game_dir.join("Wow.exe"))
+            .args(["-config", "ForeverLauncher.wtf"])
+            .current_dir(game_dir)
+            .spawn()
+            .map(|child| child.id())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Everything one Play needs, fixed when Play is pressed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayRequest {
+    pub game_dir: PathBuf,
+    pub server: String,
+    pub login_port: u32,
+    pub rest_port: u32,
+    pub mode: DisplayMode,
+    pub key: [u8; 32],
+    pub group: u32,
+    /// The relay's local ports: 1119 and 8081. Tests use spare ports.
+    pub local_login_port: u16,
+    pub local_rest_port: u16,
+}
+
+impl PlayRequest {
+    /// The request for the saved settings. `system_size` is the primary monitor's current mode, used when the
+    /// resolution is "System". Err: a bad `public_key` or `region_group` in settings.ini.
+    pub fn from_settings(settings: &Settings, system_size: (u32, u32)) -> Result<PlayRequest, String> {
+        let size = match settings.resolution {
+            Resolution::System => system_size,
+            Resolution::Size(w, h) => (w, h),
+        };
+        let folder = PathBuf::from(settings.game_dir.trim());
+        Ok(PlayRequest {
+            game_dir: detect::resolve_game_dir(&folder).unwrap_or(folder),
+            server: settings.server.trim().to_string(),
+            login_port: settings.login_port,
+            rest_port: settings.rest_port,
+            mode: DisplayMode {
+                fullscreen: settings.display == Display::Fullscreen,
+                size,
+            },
+            key: settings.key()?,
+            group: settings.group()?,
+            local_login_port: crate::LOCAL_LOGIN_PORT,
+            local_rest_port: crate::LOCAL_REST_PORT,
+        })
+    }
+}
+
+/// What Play does about the game: start it, or attach to the one that runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Launch,
+    Attach(GameProcess),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartError {
+    /// A hard check failed; the text says why.
+    Check(String),
+    /// The portal does not resolve to 127.0.0.1: the hosts fix is offered.
+    Portal(String),
+    /// More than one Wow.exe runs.
+    SeveralGames(usize),
+    /// This relay port on 127.0.0.1 is taken.
+    PortBusy(u16),
+    /// ForeverLauncher.wtf could not be written.
+    Wtf(String),
+    /// Wow.exe could not be started.
+    Launch(String),
+    /// The game process could not be opened.
+    Open,
+}
+
+impl StartError {
+    pub fn text(&self) -> String {
+        match self {
+            StartError::Check(message) | StartError::Portal(message) => message.clone(),
+            StartError::SeveralGames(n) => format!("{n} copies of Wow.exe are running: close the others first."),
+            StartError::PortBusy(port) => format!(
+                "Port {port} on 127.0.0.1 is in use: close Karrz's launcher or another relay, then press Play again."
+            ),
+            StartError::Wtf(e) => format!(r"Could not write WTF\ForeverLauncher.wtf: {e}"),
+            StartError::Launch(e) => format!("Could not start Wow.exe: {e}"),
+            StartError::Open => "Could not open the game process: run the launcher as the same Windows user as the \
+                                 game (not as administrator). The game keeps running."
+                .to_string(),
+        }
+    }
+}
+
+/// Spec section 5, step 1 and the decision of step 3: the hard checks, then Attach or launch. Nothing is
+/// written and no port is opened here, so a refusal (or a declined Attach afterwards) leaves everything as it was.
+pub fn preflight(req: &PlayRequest, system: &dyn System) -> Result<Decision, StartError> {
+    let resolve = |name: &str| system.resolve_ipv4(name);
+    check::server_addresses(&req.server, &resolve).map_err(StartError::Check)?;
+    if !check::port_ok(req.login_port) || !check::port_ok(req.rest_port) {
+        return Err(StartError::Check(check::PORTS_MESSAGE.to_string()));
+    }
+    check::portal_is_local(&resolve).map_err(StartError::Portal)?;
+    let mut games = system.games();
+    match games.len() {
+        0 if detect::is_game_dir(&req.game_dir) => Ok(Decision::Launch),
+        0 => Err(StartError::Check(format!(
+            "Wow.exe was not found in '{}': choose the game folder with Browse or Detect.",
+            req.game_dir.display()
+        ))),
+        1 => Ok(Decision::Attach(games.remove(0))),
+        n => Err(StartError::SeveralGames(n)),
+    }
+}
+
+/// Spec section 5, steps 3 to 5: bind both relay ports, then (launch only) write the WTF and start the game,
+/// open the process, start the watcher. Every failure releases the relay before it returns. `on_event` is
+/// called on the watcher's thread.
+pub fn start(
+    req: &PlayRequest,
+    decision: &Decision,
+    system: &dyn System,
+    on_event: Box<dyn Fn(Event) + Send>,
+) -> Result<Session, StartError> {
+    let server = req.server.trim().to_string();
+    let routes = [
+        Route {
+            local_port: req.local_login_port,
+            server: server.clone(),
+            server_port: req.login_port as u16,
+        },
+        Route {
+            local_port: req.local_rest_port,
+            server,
+            server_port: req.rest_port as u16,
+        },
+    ];
+    let mut relay = match Relay::start(&routes) {
+        Ok(relay) => relay,
+        Err(RelayError::PortBusy(port)) => return Err(StartError::PortBusy(port)),
+    };
+    let pid = match decision {
+        // the running game owns ForeverLauncher.wtf: it is never written for Attach
+        Decision::Attach(game) => game.pid,
+        Decision::Launch => {
+            if let Err(e) = wtf::write_launcher_wtf(&req.game_dir, crate::PORTAL, req.mode) {
+                relay.stop();
+                return Err(StartError::Wtf(e.to_string()));
+            }
+            match system.launch(&req.game_dir) {
+                Ok(pid) => pid,
+                Err(e) => {
+                    relay.stop();
+                    return Err(StartError::Launch(e));
+                }
+            }
+        }
+    };
+    let Some(game) = ProcessMemory::open(pid) else {
+        relay.stop();
+        return Err(StartError::Open);
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (key, group, stop_flag) = (req.key, req.group, stop.clone());
+    let thread = thread::spawn(move || watch(game, relay, key, group, stop_flag, on_event));
+    Ok(Session {
+        pid,
+        stop,
+        thread: Some(thread),
+    })
+}
+
+/// What the watcher reports; the window turns each into the status line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The game connected through the relay (the first connection).
+    Connected,
+    /// The relay could not reach the server: "<port>: <reason>".
+    RelayError(String),
+    /// Exactly one table was found and now holds the server key.
+    KeyWritten,
+    /// The game had put its own key back; the server key was written again.
+    KeyRewritten,
+    /// The key could not be written into the game.
+    WriteFailed,
+    /// This many tables exist and none is remembered: nothing is written.
+    SeveralTables(usize),
+    /// The game exited: the relay is stopped and the handles are closed.
+    Ended,
+}
+
+/// The key watcher's state: one `step` is one round of play.ps1's watch loop.
+pub struct Watcher {
+    key: [u8; 32],
+    group: u32,
+    scanner: Scanner,
+    /// The key table that holds the server key.
+    table: Option<u64>,
+    next_scan: Option<Instant>,
+    burst_until: Option<Instant>,
+    connections: u32,
+    relay_error: String,
+    write_fail_said: bool,
+    several_said: bool,
+}
+
+impl Watcher {
+    pub fn new(key: [u8; 32], group: u32) -> Watcher {
+        Watcher::with_scanner(key, group, Scanner::new())
+    }
+
+    /// With a scanner of another chunk size, for tests.
+    pub fn with_scanner(key: [u8; 32], group: u32, scanner: Scanner) -> Watcher {
+        Watcher {
+            key,
+            group,
+            scanner,
+            table: None,
+            next_scan: None,
+            burst_until: None,
+            connections: 0,
+            relay_error: String::new(),
+            write_fail_said: false,
+            several_said: false,
+        }
+    }
+
+    /// One round. `connections` and `relay_error` are the relay's counters now. Returns the pause before the
+    /// next round in milliseconds.
+    pub fn step(
+        &mut self,
+        now: Instant,
+        memory: &dyn Memory,
+        connections: u32,
+        relay_error: &str,
+        emit: &dyn Fn(Event),
+    ) -> u32 {
+        if connections != self.connections {
+            if self.connections == 0 {
+                emit(Event::Connected);
+            }
+            self.connections = connections;
+            self.burst_until = Some(now + BURST); // a login started: look for the key table without the 3 s wait
+        }
+        if !relay_error.is_empty() && relay_error != self.relay_error {
+            self.relay_error = relay_error.to_string();
+            emit(Event::RelayError(self.relay_error.clone()));
+        }
+        let burst = self.burst_until.map_or(false, |until| now < until);
+        if let Some(table) = self.table {
+            // guard the table: write the key again if the game put its own key back; look again if it is gone
+            match keys::state(memory, table, self.group, &self.key) {
+                TableState::Invalid => {
+                    self.table = None;
+                    return 0;
+                }
+                TableState::Original => {
+                    if keys::write(memory, table, self.group, &self.key) {
+                        emit(Event::KeyRewritten);
+                    } else {
+                        self.write_failed(emit);
+                    }
+                }
+                TableState::Patched => {}
+            }
+        } else if burst || self.next_scan.map_or(true, |at| now >= at) {
+            // No table yet: look during a login without waiting, otherwise every 3 s. Write only when exactly one
+            // table exists: writing into the other table the game builds while the world loads crashed it.
+            self.next_scan = Some(now + SCAN_EVERY);
+            let found = self.scanner.find(memory);
+            if found.len() == 1 {
+                if keys::write(memory, found[0], self.group, &self.key) {
+                    self.table = Some(found[0]);
+                    emit(Event::KeyWritten);
+                } else {
+                    self.write_failed(emit);
+                }
+            } else if found.len() > 1 && !self.several_said {
+                self.several_said = true;
+                emit(Event::SeveralTables(found.len()));
+            }
+        }
+        if burst && self.table.is_none() {
+            PAUSE_IN_BURST_MS
+        } else {
+            PAUSE_MS
+        }
+    }
+
+    fn write_failed(&mut self, emit: &dyn Fn(Event)) {
+        if !self.write_fail_said {
+            self.write_fail_said = true;
+            emit(Event::WriteFailed);
+        }
+    }
+}
+
+/// The watcher thread: rounds until the game exits or the session is stopped.
+fn watch(
+    game: ProcessMemory,
+    mut relay: Relay,
+    key: [u8; 32],
+    group: u32,
+    stop: Arc<AtomicBool>,
+    emit: Box<dyn Fn(Event) + Send>,
+) {
+    let mut watcher = Watcher::new(key, group);
+    let mut pause = 0;
+    loop {
+        // the pause is a wait on the game's process: it returns at once when the game exits
+        if game.wait_exit(pause) {
+            relay.stop();
+            drop(game);
+            emit(Event::Ended);
+            return;
+        }
+        if stop.load(Ordering::SeqCst) {
+            relay.stop();
+            return;
+        }
+        pause = watcher.step(Instant::now(), &game, relay.connections(), &relay.last_error(), &*emit);
+    }
+}
+
+/// A running session: the relay and the watcher thread.
+pub struct Session {
+    pid: u32,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Session {
+    /// The game's process id.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Stops the relay and the key watcher and waits for them (at most one watcher round). The game keeps
+    /// running; no new login is possible until a launcher attaches to it again.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// One session at a time: Play is refused from the click until the session ends or its start fails.
+#[derive(Default)]
+pub struct PlayGate {
+    busy: AtomicBool,
+}
+
+impl PlayGate {
+    /// True for the one caller that may go on with Play.
+    pub fn try_begin(&self) -> bool {
+        !self.busy.swap(true, Ordering::SeqCst)
+    }
+
+    /// The session ended, or its start failed or was declined.
+    pub fn finish(&self) {
+        self.busy.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{fill_table, hex, test_key, two_free_ports, FakeMemory, StandIn, TempDir};
+    use std::cell::RefCell;
+    use std::fs;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::Mutex;
+
+    // ---- the watcher's rules, without a process ------------------------------------------------------------
+
+    struct Rounds {
+        watcher: Watcher,
+        events: RefCell<Vec<Event>>,
+        start: Instant,
+    }
+
+    impl Rounds {
+        fn new() -> Rounds {
+            let watcher = Watcher::with_scanner(test_key(), 8, Scanner::with_chunk(4096));
+            Rounds {
+                watcher,
+                events: RefCell::new(Vec::new()),
+                start: Instant::now(),
+            }
+        }
+
+        /// One round `ms` milliseconds after the start: the pause it asks for and what it said.
+        fn step(&mut self, ms: u64, memory: &FakeMemory, connections: u32, relay_error: &str) -> (u32, Vec<Event>) {
+            let events = &self.events;
+            let now = self.start + Duration::from_millis(ms);
+            let pause = self
+                .watcher
+                .step(now, memory, connections, relay_error, &|e| events.borrow_mut().push(e));
+            (pause, self.events.borrow_mut().drain(..).collect())
+        }
+    }
+
+    const KEY_AT: usize = 7 * 40 + 4; // record 8's key, from the start of a table
+
+    #[test]
+    fn one_table_gets_the_key_and_is_then_guarded() {
+        let memory = FakeMemory::new(8192);
+        memory.put_table(1000);
+        let mut rounds = Rounds::new();
+        assert_eq!(rounds.step(0, &memory, 0, ""), (500, vec![Event::KeyWritten]));
+        assert_eq!(memory.bytes(1000 + KEY_AT, 32), test_key());
+        assert_eq!(rounds.step(500, &memory, 0, ""), (500, vec![])); // guarded: nothing to do
+        memory.put_table(1000); // the game puts its own key back
+        assert_eq!(rounds.step(1000, &memory, 0, ""), (500, vec![Event::KeyRewritten]));
+        assert_eq!(memory.bytes(1000 + KEY_AT, 32), test_key());
+    }
+
+    #[test]
+    fn two_tables_get_nothing_and_it_is_said_once() {
+        let memory = FakeMemory::new(8192);
+        memory.put_table(1000);
+        memory.put_table(3000);
+        let before = memory.bytes(0, 8192);
+        let mut rounds = Rounds::new();
+        assert_eq!(rounds.step(0, &memory, 0, ""), (500, vec![Event::SeveralTables(2)]));
+        assert_eq!(rounds.step(3000, &memory, 0, ""), (500, vec![])); // scanned again, not said again
+        assert_eq!(memory.bytes(0, 8192), before); // nothing was written
+        memory.clear(3000, 480); // one of them goes away
+        assert_eq!(rounds.step(6000, &memory, 0, ""), (500, vec![Event::KeyWritten]));
+        assert_eq!(memory.bytes(1000 + KEY_AT, 32), test_key());
+    }
+
+    #[test]
+    fn without_a_login_the_scan_runs_every_three_seconds() {
+        let memory = FakeMemory::new(8192);
+        let mut rounds = Rounds::new();
+        assert_eq!(rounds.step(0, &memory, 0, ""), (500, vec![])); // the first scan finds nothing
+        memory.put_table(1000);
+        assert_eq!(rounds.step(500, &memory, 0, ""), (500, vec![])); // no scan yet
+        assert_eq!(rounds.step(2999, &memory, 0, ""), (500, vec![]));
+        assert_eq!(rounds.step(3000, &memory, 0, ""), (500, vec![Event::KeyWritten]));
+    }
+
+    #[test]
+    fn a_new_relay_connection_starts_fast_scans() {
+        let memory = FakeMemory::new(8192);
+        let mut rounds = Rounds::new();
+        assert_eq!(rounds.step(0, &memory, 0, ""), (500, vec![]));
+        assert_eq!(rounds.step(500, &memory, 1, ""), (100, vec![Event::Connected])); // a login started
+        memory.put_table(1000);
+        assert_eq!(rounds.step(600, &memory, 1, ""), (500, vec![Event::KeyWritten]));
+        // found after 100 ms, not 3 s
+    }
+
+    #[test]
+    fn the_fast_scans_last_twenty_seconds_after_each_new_connection() {
+        let memory = FakeMemory::new(8192);
+        let mut rounds = Rounds::new();
+        assert_eq!(rounds.step(0, &memory, 1, ""), (100, vec![Event::Connected]));
+        assert_eq!(rounds.step(19_900, &memory, 1, ""), (100, vec![]));
+        assert_eq!(rounds.step(20_000, &memory, 1, ""), (500, vec![])); // over
+        assert_eq!(rounds.step(20_500, &memory, 2, ""), (100, vec![])); // a new connection: again, said once
+        assert_eq!(rounds.step(40_400, &memory, 2, ""), (100, vec![]));
+        assert_eq!(rounds.step(40_500, &memory, 2, ""), (500, vec![]));
+    }
+
+    #[test]
+    fn a_table_that_is_gone_is_forgotten_and_looked_for_again() {
+        let memory = FakeMemory::new(8192);
+        memory.put_table(1000);
+        let mut rounds = Rounds::new();
+        assert_eq!(rounds.step(0, &memory, 0, ""), (500, vec![Event::KeyWritten]));
+        memory.clear(1000, 480); // the game freed the table
+        memory.put_table(2000); // and built a new one elsewhere
+        assert_eq!(rounds.step(500, &memory, 0, ""), (0, vec![])); // forgotten: the next round follows at once
+        assert_eq!(rounds.step(500, &memory, 0, ""), (500, vec![])); // but the 3 s since the last scan are not over
+        assert_eq!(rounds.step(3000, &memory, 0, ""), (500, vec![Event::KeyWritten]));
+        assert_eq!(memory.bytes(2000 + KEY_AT, 32), test_key());
+    }
+
+    #[test]
+    fn a_failed_write_is_said_once() {
+        let memory = FakeMemory::new(8192);
+        memory.put_table(1000);
+        memory.set_writable(false);
+        let mut rounds = Rounds::new();
+        assert_eq!(rounds.step(0, &memory, 0, ""), (500, vec![Event::WriteFailed]));
+        assert_eq!(rounds.step(3000, &memory, 0, ""), (500, vec![]));
+        memory.set_writable(true);
+        assert_eq!(rounds.step(6000, &memory, 0, ""), (500, vec![Event::KeyWritten]));
+    }
+
+    #[test]
+    fn relay_errors_are_said_when_they_change() {
+        let memory = FakeMemory::new(8192);
+        let mut rounds = Rounds::new();
+        let (_, said) = rounds.step(0, &memory, 1, "1119: refused");
+        assert_eq!(said, vec![Event::Connected, Event::RelayError("1119: refused".into())]);
+        assert_eq!(rounds.step(100, &memory, 1, "1119: refused").1, vec![]);
+        assert_eq!(
+            rounds.step(200, &memory, 1, "8081: timed out").1,
+            vec![Event::RelayError("8081: timed out".into())]
+        );
+    }
+
+    // ---- preflight and start, with a stand-in for the PC and for the game ----------------------------------
+
+    /// The PC as the session sees it: fixed name resolution, a list of running games, and a game start that
+    /// starts the stand-in process instead.
+    struct FakeSystem {
+        portal_is_local: bool,
+        games: Vec<GameProcess>,
+        launch_tables: usize,
+        launch_fails: bool,
+        launched: AtomicU32,
+        standins: Mutex<Vec<StandIn>>,
+    }
+
+    impl FakeSystem {
+        fn new() -> FakeSystem {
+            FakeSystem {
+                portal_is_local: true,
+                games: Vec::new(),
+                launch_tables: 1,
+                launch_fails: false,
+                launched: AtomicU32::new(0),
+                standins: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn launched(&self) -> u32 {
+            self.launched.load(Ordering::SeqCst)
+        }
+
+        /// Waits until the launched stand-in reads exactly these keys in record 8 of its tables.
+        fn wait_for_keys(&self, want: Vec<String>) -> bool {
+            self.standins.lock().unwrap()[0].wait_for(|keys| keys == want.as_slice())
+        }
+    }
+
+    impl System for FakeSystem {
+        fn resolve_ipv4(&self, name: &str) -> Vec<Ipv4Addr> {
+            if name.eq_ignore_ascii_case(crate::PORTAL) {
+                return if self.portal_is_local {
+                    vec![Ipv4Addr::LOCALHOST]
+                } else {
+                    Vec::new()
+                };
+            }
+            if name == "localhost" {
+                return vec![Ipv4Addr::LOCALHOST];
+            }
+            name.parse().map(|ip| vec![ip]).unwrap_or_default()
+        }
+
+        fn games(&self) -> Vec<GameProcess> {
+            self.games.clone()
+        }
+
+        fn launch(&self, _game_dir: &Path) -> Result<u32, String> {
+            if self.launch_fails {
+                return Err("no game here".to_string());
+            }
+            self.launched.fetch_add(1, Ordering::SeqCst);
+            let standin = StandIn::start(self.launch_tables);
+            let pid = standin.pid();
+            self.standins.lock().unwrap().push(standin);
+            Ok(pid)
+        }
+    }
+
+    /// A game folder with a Wow.exe file in it (never started: the fake system starts the stand-in).
+    fn game_dir() -> TempDir {
+        let dir = TempDir::new();
+        fs::write(dir.path().join("Wow.exe"), b"stand-in").unwrap();
+        dir
+    }
+
+    fn request(game_dir: &Path) -> PlayRequest {
+        let (local_login_port, local_rest_port) = two_free_ports(); // never 1119 and 8081 in tests
+        PlayRequest {
+            game_dir: game_dir.to_path_buf(),
+            server: "198.51.100.10".into(),
+            login_port: 1119,
+            rest_port: 8081,
+            mode: DisplayMode {
+                fullscreen: false,
+                size: (1280, 720),
+            },
+            key: test_key(),
+            group: 8,
+            local_login_port,
+            local_rest_port,
+        }
+    }
+
+    fn is_free(port: u16) -> bool {
+        TcpListener::bind(("127.0.0.1", port)).is_ok()
+    }
+
+    fn ports_are_free(req: &PlayRequest) -> bool {
+        is_free(req.local_login_port) && is_free(req.local_rest_port)
+    }
+
+    fn events() -> (Box<dyn Fn(Event) + Send>, Receiver<Event>) {
+        let (sender, receiver) = mpsc::channel();
+        (
+            Box::new(move |event| {
+                let _ = sender.send(event);
+            }),
+            receiver,
+        )
+    }
+
+    fn wait_event(receiver: &Receiver<Event>, want: Event) -> bool {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            match receiver.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(event) if event == want => return true,
+                Ok(_) => continue,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// The key a fresh fake table holds in record 8, as hex.
+    fn original_key() -> String {
+        let mut table = vec![0u8; 480];
+        fill_table(&mut table, 0);
+        hex(&table[KEY_AT..KEY_AT + 32])
+    }
+
+    #[test]
+    fn loopback_servers_are_refused_before_any_port_opens() {
+        let dir = game_dir();
+        let system = FakeSystem::new();
+        for server in ["localhost", "127.0.0.1", "127.0.0.2", crate::PORTAL] {
+            let mut req = request(dir.path());
+            req.server = server.to_string();
+            match preflight(&req, &system) {
+                Err(StartError::Check(text)) => {
+                    assert!(text.contains("give the server's own address"), "{server}: {text}")
+                }
+                other => panic!("{server}: {other:?}"),
+            }
+            assert!(ports_are_free(&req), "{server}");
+            assert!(!dir.path().join("WTF").exists(), "{server}");
+        }
+        assert_eq!(system.launched(), 0);
+    }
+
+    #[test]
+    fn ports_outside_1_to_65535_are_refused() {
+        let dir = game_dir();
+        let system = FakeSystem::new();
+        for (login_port, rest_port) in [(0, 8081), (65536, 8081), (1119, 0), (1119, 70000)] {
+            let mut req = request(dir.path());
+            (req.login_port, req.rest_port) = (login_port, rest_port);
+            assert_eq!(
+                preflight(&req, &system),
+                Err(StartError::Check(check::PORTS_MESSAGE.to_string()))
+            );
+            assert!(ports_are_free(&req));
+        }
+    }
+
+    #[test]
+    fn the_portal_must_point_at_this_pc() {
+        let dir = game_dir();
+        let mut system = FakeSystem::new();
+        system.portal_is_local = false;
+        let req = request(dir.path());
+        assert!(
+            matches!(preflight(&req, &system), Err(StartError::Portal(text)) if text.contains("must resolve to 127.0.0.1"))
+        );
+        assert!(ports_are_free(&req));
+    }
+
+    #[test]
+    fn more_than_one_game_stops_play() {
+        let dir = game_dir();
+        let mut system = FakeSystem::new();
+        system.games = vec![
+            GameProcess {
+                pid: 11,
+                path: String::new(),
+            },
+            GameProcess {
+                pid: 12,
+                path: String::new(),
+            },
+        ];
+        let req = request(dir.path());
+        assert_eq!(preflight(&req, &system), Err(StartError::SeveralGames(2)));
+        assert!(ports_are_free(&req));
+    }
+
+    #[test]
+    fn launching_needs_wow_exe_and_attaching_does_not() {
+        let empty = TempDir::new();
+        let req = request(empty.path());
+        assert!(
+            matches!(preflight(&req, &FakeSystem::new()), Err(StartError::Check(text)) if text.contains("Wow.exe"))
+        );
+        let mut system = FakeSystem::new();
+        system.games = vec![GameProcess {
+            pid: 4242,
+            path: r"C:\Games\Wow.exe".into(),
+        }];
+        assert_eq!(preflight(&req, &system), Ok(Decision::Attach(system.games[0].clone())));
+        assert_eq!(
+            preflight(&request(game_dir().path()), &FakeSystem::new()),
+            Ok(Decision::Launch)
+        );
+    }
+
+    #[test]
+    fn a_request_is_built_from_the_settings() {
+        let mut settings = Settings::default();
+        settings.server = " 198.51.100.10 ".into();
+        settings.game_dir = r"C:\no such folder".into();
+        let req = PlayRequest::from_settings(&settings, (2560, 1440)).unwrap();
+        assert_eq!(req.server, "198.51.100.10");
+        assert_eq!(req.game_dir, PathBuf::from(r"C:\no such folder"));
+        assert_eq!((req.login_port, req.rest_port), (1119, 8081));
+        assert_eq!((req.local_login_port, req.local_rest_port), (1119, 8081));
+        assert_eq!(
+            req.mode,
+            DisplayMode {
+                fullscreen: false,
+                size: (2560, 1440)
+            }
+        ); // "System"
+        assert_eq!((req.key[0], req.key[31], req.group), (0x02, 0x69, 8));
+
+        settings.display = Display::Fullscreen;
+        settings.resolution = Resolution::Size(1920, 1080);
+        let req = PlayRequest::from_settings(&settings, (2560, 1440)).unwrap();
+        assert_eq!(
+            req.mode,
+            DisplayMode {
+                fullscreen: true,
+                size: (1920, 1080)
+            }
+        );
+
+        let game = game_dir();
+        let inner = game.path().join("_forever_");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("Wow.exe"), b"stand-in").unwrap();
+        fs::remove_file(game.path().join("Wow.exe")).unwrap();
+        settings.game_dir = game.path().display().to_string(); // the World of Warcraft folder
+        assert_eq!(
+            PlayRequest::from_settings(&settings, (2560, 1440)).unwrap().game_dir,
+            inner
+        );
+
+        settings.public_key = Some("12".into());
+        assert!(PlayRequest::from_settings(&settings, (2560, 1440))
+            .unwrap_err()
+            .contains("public_key"));
+        settings.public_key = None;
+        settings.region_group = Some("13".into());
+        assert!(PlayRequest::from_settings(&settings, (2560, 1440))
+            .unwrap_err()
+            .contains("region_group"));
+    }
+
+    #[test]
+    fn attach_declined_or_accepted_never_writes_the_wtf() {
+        let dir = game_dir();
+        let wtf = dir.path().join("WTF").join("ForeverLauncher.wtf");
+        fs::create_dir_all(wtf.parent().unwrap()).unwrap();
+        fs::write(&wtf, "SET portal \"the running game's\"\r\n").unwrap();
+        let mut game = StandIn::start(1); // the game that is already running
+        let mut system = FakeSystem::new();
+        system.games = vec![GameProcess {
+            pid: game.pid(),
+            path: String::new(),
+        }];
+        let req = request(dir.path());
+
+        // one game runs: Attach is offered. Declining means that nothing more is called: nothing has changed.
+        let decision = preflight(&req, &system).unwrap();
+        assert_eq!(decision, Decision::Attach(system.games[0].clone()));
+        assert_eq!(
+            fs::read_to_string(&wtf).unwrap(),
+            "SET portal \"the running game's\"\r\n"
+        );
+        assert!(ports_are_free(&req));
+
+        // accepted: relay and key for the running game; its settings file stays as it is
+        let (emit, said) = events();
+        let mut session = start(&req, &decision, &system, emit).unwrap();
+        assert_eq!(session.pid(), game.pid());
+        assert!(!is_free(req.local_login_port) && !is_free(req.local_rest_port));
+        assert!(wait_event(&said, Event::KeyWritten));
+        assert!(
+            game.wait_for(|keys| keys.len() == 1 && keys[0] == hex(&test_key())),
+            "{:?}",
+            game.keys()
+        );
+        assert_eq!(
+            fs::read_to_string(&wtf).unwrap(),
+            "SET portal \"the running game's\"\r\n"
+        );
+        assert_eq!(system.launched(), 0);
+
+        // the game exits: the session ends by itself and the ports are free again
+        game.kill();
+        assert!(wait_event(&said, Event::Ended));
+        assert!(ports_are_free(&req));
+        session.stop();
+    }
+
+    #[test]
+    fn a_busy_second_port_changes_nothing_and_a_retry_works() {
+        let dir = game_dir();
+        let system = FakeSystem::new();
+        let req = request(dir.path());
+        let decision = preflight(&req, &system).unwrap();
+        assert_eq!(decision, Decision::Launch);
+
+        let blocker = TcpListener::bind(("127.0.0.1", req.local_rest_port)).unwrap(); // another relay has it
+        let (emit, _said) = events();
+        assert_eq!(
+            start(&req, &decision, &system, emit).err(),
+            Some(StartError::PortBusy(req.local_rest_port))
+        );
+        assert!(is_free(req.local_login_port)); // the first port was released again
+        assert!(!dir.path().join("WTF").exists()); // nothing written
+        assert_eq!(system.launched(), 0); // nothing started
+
+        drop(blocker);
+        let (emit, said) = events();
+        let mut session = start(&req, &decision, &system, emit).unwrap();
+        let text = fs::read_to_string(dir.path().join("WTF").join("ForeverLauncher.wtf")).unwrap();
+        assert!(text.contains("SET portal \"trinity.actual.battle.net\"\r\n"), "{text}");
+        assert!(
+            text.contains("SET gxMaximize \"0\"\r\n") && text.contains("SET GxWindowedResolution \"1280x720\"\r\n"),
+            "{text}"
+        );
+        assert_eq!(system.launched(), 1);
+        assert!(wait_event(&said, Event::KeyWritten));
+        assert!(system.wait_for_keys(vec![hex(&test_key())])); // the stand-in itself reads the server key
+        session.stop(); // the launcher stops the session: relay down, the game keeps running
+        assert!(ports_are_free(&req));
+    }
+
+    #[test]
+    fn two_play_requests_start_one_session() {
+        let gate = PlayGate::default();
+        assert!(!gate.is_busy());
+        assert!(gate.try_begin()); // the first click
+        assert!(!gate.try_begin()); // the second click is refused
+        assert!(gate.is_busy());
+
+        let dir = game_dir();
+        let system = FakeSystem::new();
+        let req = request(dir.path());
+        let (emit, _said) = events();
+        let mut session = start(&req, &Decision::Launch, &system, emit).unwrap();
+        // even past the gate a second start cannot run beside the first: the relay ports are taken
+        let (emit, _said2) = events();
+        assert_eq!(
+            start(&req, &Decision::Launch, &system, emit).err(),
+            Some(StartError::PortBusy(req.local_login_port))
+        );
+        assert_eq!(system.launched(), 1);
+
+        session.stop();
+        gate.finish();
+        assert!(!gate.is_busy());
+        assert!(gate.try_begin()); // after the session, Play works again
+    }
+
+    #[test]
+    fn of_many_clicks_at_once_exactly_one_begins() {
+        let gate = Arc::new(PlayGate::default());
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let gate = gate.clone();
+                thread::spawn(move || gate.try_begin())
+            })
+            .collect();
+        let begun = threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .filter(|&won| won)
+            .count();
+        assert_eq!(begun, 1);
+    }
+
+    #[test]
+    fn a_game_that_does_not_start_releases_the_relay() {
+        let dir = game_dir();
+        let mut system = FakeSystem::new();
+        system.launch_fails = true;
+        let req = request(dir.path());
+        let (emit, _said) = events();
+        assert_eq!(
+            start(&req, &Decision::Launch, &system, emit).err(),
+            Some(StartError::Launch("no game here".into()))
+        );
+        assert!(ports_are_free(&req));
+    }
+
+    #[test]
+    fn a_game_that_cannot_be_opened_releases_the_relay() {
+        let dir = game_dir();
+        let system = FakeSystem::new();
+        let req = request(dir.path());
+        let gone = Decision::Attach(GameProcess {
+            pid: 0xFFFF_FFF0,
+            path: String::new(),
+        }); // no such process
+        let (emit, _said) = events();
+        assert_eq!(start(&req, &gone, &system, emit).err(), Some(StartError::Open));
+        assert!(ports_are_free(&req));
+    }
+
+    #[test]
+    fn a_game_with_two_tables_gets_no_key() {
+        let dir = game_dir();
+        let mut system = FakeSystem::new();
+        system.launch_tables = 2;
+        let req = request(dir.path());
+        let (emit, said) = events();
+        let mut session = start(&req, &Decision::Launch, &system, emit).unwrap();
+        assert!(wait_event(&said, Event::SeveralTables(2)));
+        thread::sleep(Duration::from_millis(700)); // one more round of the watcher
+        assert!(system.wait_for_keys(vec![original_key(), original_key()])); // nothing was written
+        session.stop();
+    }
+
+    #[test]
+    fn start_errors_say_what_to_do() {
+        assert_eq!(StartError::Check("why".into()).text(), "why");
+        assert_eq!(StartError::Portal("why".into()).text(), "why");
+        assert!(StartError::SeveralGames(2).text().contains("2 copies of Wow.exe"));
+        assert!(StartError::PortBusy(8081)
+            .text()
+            .contains("Port 8081 on 127.0.0.1 is in use"));
+        assert!(StartError::PortBusy(8081)
+            .text()
+            .contains("Karrz's launcher or another relay"));
+        assert!(StartError::Wtf("denied".into())
+            .text()
+            .contains("ForeverLauncher.wtf: denied"));
+        assert!(StartError::Launch("denied".into()).text().contains("Wow.exe: denied"));
+        assert!(StartError::Open.text().contains("same Windows user"));
+    }
+}

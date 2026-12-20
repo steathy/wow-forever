@@ -140,6 +140,11 @@ impl FakeMemory {
         fill_table(&mut data.borrow_mut(), (address - base) as usize);
     }
 
+    /// Zeroes `len` bytes at `offset` in the first region.
+    pub fn clear(&self, offset: usize, len: usize) {
+        self.regions[0].1.borrow_mut()[offset..offset + len].fill(0);
+    }
+
     /// `len` bytes at `offset` in the first region.
     pub fn bytes(&self, offset: usize, len: usize) -> Vec<u8> {
         self.regions[0].1.borrow()[offset..offset + len].to_vec()

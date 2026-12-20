@@ -7,6 +7,7 @@ pub mod detect;
 pub mod display;
 pub mod keys;
 pub mod relay;
+pub mod session;
 pub mod settings;
 #[cfg(test)]
 pub(crate) mod testutil;
