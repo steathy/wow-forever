@@ -8,6 +8,8 @@
 #   <out>/forever.key.pem         server private key       -> the server's certs folder
 # To renew the server certificate later, put forever_root_ca.key back into <out>/ca first.
 # CERT_HOST overrides the server name (integration test negative case only).
+# Needs OpenSSL 3 (`openssl version`): OpenSSL 1.1.1, as older Git for Windows ships it, adds `req -addext` extensions
+# beside those of its default config, so the CA gets a second basicConstraints and the verify at the end fails.
 set -eu
 OUT=${1:?usage: gen-certs.sh <output-dir> [server-days]}
 DAYS=${2:-395}

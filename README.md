@@ -30,7 +30,8 @@ server's `APPDATA/data`. worldserver runs as 99:100 and must be able to read all
 
 ## Certificates
 
-The client logs in to `trinity.actual.battle.net` over TLS. Create your own CA, limited to `*.actual.battle.net`:
+The client logs in to `trinity.actual.battle.net` over TLS. Create your own CA, limited to `*.actual.battle.net`
+(the script needs OpenSSL 3; `openssl version` shows yours):
 
 ```sh
 scripts/gen-certs.sh ./pki
