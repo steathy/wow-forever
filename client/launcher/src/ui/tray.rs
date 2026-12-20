@@ -1,4 +1,5 @@
 //! The tray icon: tooltip, notification, right-click menu.
+
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
