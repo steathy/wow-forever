@@ -67,7 +67,7 @@ pub fn view_of_status(status: &Status) -> StatusView {
     let (dot, fix) = match status {
         Status::Ready => (Dot::Green, Fix::None),
         Status::NoServer => (Dot::Grey, Fix::None),
-        Status::BadServer(_) | Status::Unreachable(_) => (Dot::Red, Fix::None),
+        Status::BadServer(_) | Status::Ports(_) | Status::Unreachable(_) => (Dot::Red, Fix::None),
         Status::NeedHosts(_) => (Dot::Red, Fix::Hosts),
         Status::NeedCa(_) => (Dot::Red, Fix::Ca),
     };
@@ -75,6 +75,15 @@ pub fn view_of_status(status: &Status) -> StatusView {
         dot,
         text: status.text(),
         fix,
+    }
+}
+
+/// A status from Play's own check that ends Play before its questions: the relay's ports cannot be opened (Play's
+/// preflight already refused every other non-advisory status). `None`: Play goes on.
+pub fn play_stopper(status: &Status) -> Option<StatusView> {
+    match status {
+        Status::Ports(_) => Some(view_of_status(status)),
+        _ => None,
     }
 }
 
@@ -290,6 +299,25 @@ mod tests {
             let view = view_of_start_error(&error);
             assert_eq!((view.dot, view.fix), (Dot::Red, Fix::None), "{error:?}");
             assert_eq!(view.text, error.text());
+        }
+    }
+
+    #[test]
+    fn taken_ports_are_red_and_end_play_before_its_questions() {
+        let taken = Status::Ports(vec![crate::ports::Problem::Failed {
+            port: 1119,
+            error: "x".into(),
+        }]);
+        let view = view_of_status(&taken);
+        assert_eq!((view.dot, view.fix), (Dot::Red, Fix::None));
+        assert_eq!(view.text, taken.text());
+        assert_eq!(play_stopper(&taken), Some(view));
+        for goes_on in [
+            Status::Ready,
+            Status::NeedCa("x".into()),
+            Status::Unreachable("x".into()),
+        ] {
+            assert_eq!(play_stopper(&goes_on), None, "{goes_on:?}");
         }
     }
 

@@ -61,6 +61,11 @@ impl App {
                 return;
             }
         };
+        // Play's own check found the relay's ports taken: said before any question (the bind still checks again)
+        if let Some(view) = status.as_ref().and_then(logic::play_stopper) {
+            self.play_ended(view);
+            return;
+        }
         if let Some(status) = status.filter(Status::is_advisory) {
             self.reveal();
             if self.message(&logic::advisory_question(&status), MB_YESNO | MB_ICONWARNING) != IDYES {

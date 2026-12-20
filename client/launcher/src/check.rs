@@ -1,10 +1,11 @@
-//! The status line's checks: the server address, the portal name, and a TLS handshake to both server ports that
-//! Windows verifies for the portal name. The address rules are also Play's hard checks.
+//! The status line's checks: the server address, the portal name, the relay's two local ports, and a TLS handshake
+//! to both server ports that Windows verifies for the portal name. The address rules are also Play's hard checks.
 
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::ports::{self, Problem};
 use crate::relay::resolve_ipv4;
 use crate::PORTAL;
 
@@ -99,18 +100,45 @@ pub fn is_untrusted_root(reason: &str) -> bool {
 /// Connects and completes a TLS handshake that Windows (SChannel) verifies for `name`: a chain to a trusted
 /// root and a matching name, as check-server.ps1's `AuthenticateAsClient`.
 pub fn tls_probe(address: SocketAddr, name: &str) -> Result<(), TlsFailure> {
-    let fail = |reason: String| TlsFailure {
+    let stream = TcpStream::connect_timeout(&address, TIMEOUT).map_err(|e| failure(e.to_string()))?;
+    handshake(stream, name)
+}
+
+/// The TLS check of one server port: the addresses in order, as the relay connects; the first that accepts a TCP
+/// connection decides, and its result names it ("198.51.100.10:1119: ..."). If none accepts, the failure lists every
+/// address with its error, joined by "; ".
+pub fn tls_probe_any(addresses: &[SocketAddr], name: &str) -> Result<(), TlsFailure> {
+    let mut refused = Vec::new();
+    for &address in addresses {
+        match TcpStream::connect_timeout(&address, TIMEOUT) {
+            Ok(stream) => {
+                return handshake(stream, name).map_err(|f| TlsFailure {
+                    untrusted_root: f.untrusted_root,
+                    reason: format!("{address}: {}", f.reason),
+                })
+            }
+            Err(e) => refused.push(format!("{address}: {e}")),
+        }
+    }
+    Err(failure(refused.join("; ")))
+}
+
+fn failure(reason: String) -> TlsFailure {
+    TlsFailure {
         untrusted_root: is_untrusted_root(&reason),
         reason,
-    };
-    let stream = TcpStream::connect_timeout(&address, TIMEOUT).map_err(|e| fail(e.to_string()))?;
+    }
+}
+
+/// The TLS handshake on a connected stream, verified by Windows for `name`.
+fn handshake(stream: TcpStream, name: &str) -> Result<(), TlsFailure> {
     let _ = stream.set_read_timeout(Some(TIMEOUT));
     let _ = stream.set_write_timeout(Some(TIMEOUT));
-    let connector = native_tls::TlsConnector::new().map_err(|e| fail(e.to_string()))?;
+    let connector = native_tls::TlsConnector::new().map_err(|e| failure(e.to_string()))?;
     match connector.connect(name, stream) {
         Ok(_) => Ok(()),
-        Err(native_tls::HandshakeError::Failure(e)) => Err(fail(e.to_string())),
-        Err(native_tls::HandshakeError::WouldBlock(_)) => Err(fail("the TLS handshake timed out".to_string())),
+        Err(native_tls::HandshakeError::Failure(e)) => Err(failure(e.to_string())),
+        Err(native_tls::HandshakeError::WouldBlock(_)) => Err(failure("the TLS handshake timed out".to_string())),
     }
 }
 
@@ -125,6 +153,8 @@ pub enum Status {
     BadServer(String),
     /// The portal name does not resolve to 127.0.0.1: the hosts fix is offered.
     NeedHosts(String),
+    /// The relay's local ports cannot be opened: who holds them, or why not.
+    Ports(Vec<Problem>),
     /// The server's certificate does not chain to a root this PC trusts: Trust CA is offered.
     NeedCa(String),
     /// The server did not answer, or its certificate is wrong in another way.
@@ -137,6 +167,7 @@ impl Status {
             Status::Ready => "Ready: the portal points at this PC and the server's certificate is trusted.".to_string(),
             Status::NoServer => "Enter the server's address.".to_string(),
             Status::BadServer(message) | Status::NeedHosts(message) => message.clone(),
+            Status::Ports(problems) => ports::message(problems),
             Status::NeedCa(detail) => format!("The server's certificate is not trusted on this PC ({detail})."),
             Status::Unreachable(detail) => format!("Server not reachable: {detail}"),
         }
@@ -151,28 +182,46 @@ impl Status {
 /// Runs the checks in order and returns the first failure. Blocks for up to about 20 s when the server does not
 /// answer: call it on a background thread.
 pub fn run(server: &str, login_port: u32, rest_port: u32) -> Status {
-    let resolve = |name: &str| resolve_ipv4(name);
+    let local = [crate::LOCAL_LOGIN_PORT, crate::LOCAL_REST_PORT];
+    run_with(server, login_port, rest_port, &local, &|name: &str| resolve_ipv4(name))
+}
+
+/// `run` with the relay's local ports and the name resolution given (the tests use spare ports and a fixed table).
+pub fn run_with(
+    server: &str,
+    login_port: u32,
+    rest_port: u32,
+    local_ports: &[u16],
+    resolve: &dyn Fn(&str) -> Vec<Ipv4Addr>,
+) -> Status {
     let server = server.trim();
     if server.is_empty() {
         return Status::NoServer;
     }
-    let addresses = match server_addresses(server, &resolve) {
+    let addresses = match server_addresses(server, resolve) {
         Ok(addresses) => addresses,
         Err(message) => return Status::BadServer(message),
     };
     if !port_ok(login_port) || !port_ok(rest_port) {
         return Status::BadServer(PORTS_MESSAGE.to_string());
     }
-    if let Err(message) = portal_is_local(&resolve) {
+    if let Err(message) = portal_is_local(resolve) {
         return Status::NeedHosts(message);
     }
+    let problems = ports::probe(local_ports);
+    if !problems.is_empty() {
+        return Status::Ports(problems);
+    }
     for port in [login_port, rest_port] {
-        if let Err(failure) = tls_probe(SocketAddr::from((addresses[0], port as u16)), PORTAL) {
-            let detail = format!("{server}:{port}: {}", failure.reason);
+        let targets: Vec<SocketAddr> = addresses
+            .iter()
+            .map(|&ip| SocketAddr::from((ip, port as u16)))
+            .collect();
+        if let Err(failure) = tls_probe_any(&targets, PORTAL) {
             return if failure.untrusted_root {
-                Status::NeedCa(detail)
+                Status::NeedCa(failure.reason)
             } else {
-                Status::Unreachable(detail)
+                Status::Unreachable(failure.reason)
             };
         }
     }
@@ -332,6 +381,61 @@ mod tests {
     }
 
     #[test]
+    fn the_first_address_that_answers_decides_and_a_refusal_lists_every_address() {
+        // 0.0.0.0 cannot be connected to: it fails at once (a closed port on 127.0.0.1 takes Windows about 2 s)
+        let closed = SocketAddr::from(([0, 0, 0, 0], 1119));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let talking = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"hello, this is not TLS\r\n");
+            }
+        });
+        let decided = tls_probe_any(&[closed, talking], crate::PORTAL).unwrap_err();
+        assert!(
+            decided.reason.starts_with(&format!("{talking}: ")),
+            "{}",
+            decided.reason
+        );
+        assert!(!decided.reason.contains(&closed.to_string()), "{}", decided.reason);
+
+        let other_closed = SocketAddr::from(([0, 0, 0, 0], 8081));
+        let refused = tls_probe_any(&[closed, other_closed], crate::PORTAL).unwrap_err();
+        assert!(!refused.untrusted_root);
+        let parts: Vec<&str> = refused.reason.split("; ").collect();
+        assert_eq!(parts.len(), 2, "{}", refused.reason);
+        assert!(parts[0].starts_with(&format!("{closed}: ")), "{}", refused.reason);
+        assert!(parts[1].starts_with(&format!("{other_closed}: ")), "{}", refused.reason);
+    }
+
+    #[test]
+    fn taken_local_ports_are_reported_after_the_portal_and_before_any_server_connection() {
+        let resolve = |name: &str| match name {
+            "trinity.actual.battle.net" => vec![Ipv4Addr::LOCALHOST],
+            _ => vec![Ipv4Addr::new(198, 51, 100, 10)], // never connected to: the port check comes first
+        };
+        let (a, b) = (
+            TcpListener::bind(("127.0.0.1", 0)).unwrap(),
+            TcpListener::bind(("127.0.0.1", 0)).unwrap(),
+        );
+        let local = [a.local_addr().unwrap().port(), b.local_addr().unwrap().port()];
+        let began = std::time::Instant::now();
+        match run_with("198.51.100.10", 1119, 8081, &local, &resolve) {
+            Status::Ports(problems) => {
+                assert_eq!(problems.iter().map(Problem::port).collect::<Vec<_>>(), local.to_vec());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(4)); // no TLS probe ran (it would wait 5 s)
+                                                                      // the portal comes first
+        let elsewhere = |_: &str| vec![Ipv4Addr::new(198, 51, 100, 10)];
+        assert!(matches!(
+            run_with("198.51.100.10", 1119, 8081, &local, &elsewhere),
+            Status::NeedHosts(_)
+        ));
+    }
+
+    #[test]
     fn servers_that_cannot_be_used_give_their_status_without_any_connection() {
         assert_eq!(run("", 1119, 8081), Status::NoServer);
         assert_eq!(run("  ", 1119, 8081), Status::NoServer);
@@ -375,5 +479,11 @@ mod tests {
         assert!(Status::NeedCa(String::new()).is_advisory() && Status::Unreachable(String::new()).is_advisory());
         assert!(!Status::Ready.is_advisory() && !Status::NoServer.is_advisory());
         assert!(!Status::BadServer(String::new()).is_advisory() && !Status::NeedHosts(String::new()).is_advisory());
+        let taken = vec![Problem::Failed {
+            port: 1119,
+            error: "x".into(),
+        }];
+        assert_eq!(Status::Ports(taken.clone()).text(), ports::message(&taken));
+        assert!(!Status::Ports(taken).is_advisory());
     }
 }
