@@ -116,8 +116,9 @@ There are no ready-made binaries: build it from this repository.
    start it. **Detect** finds the game, or **Browse…** to the folder that holds `Wow.exe`. Enter your
    `SERVER_ADDRESS` as **Server**; the ports stay 1119 and 8081 unless you changed them.
 4. The status line shows the first thing that is missing, with a button that fixes it. **Fix hosts…** backs the
-   hosts file up to `hosts.wowforever.bak` beside it, then replaces any active line for `trinity.actual.battle.net`
-   (Karrz's included) with `127.0.0.1 trinity.actual.battle.net # wow-forever-launcher`, or adds that line.
+   hosts file up to `hosts.wowforever.bak` beside it, then replaces every active line whose only host name is
+   `trinity.actual.battle.net` (Karrz's included) with `127.0.0.1 trinity.actual.battle.net # wow-forever-launcher`,
+   or adds that line.
    **Trust CA…** imports `forever_root_ca.crt` after the same checks as `client\trust-ca.ps1`: it asks for the file
    and for the SHA-256 fingerprint that `gen-certs.sh` printed.
 5. **Play** starts the game and keeps the relay and the key running until the game closes. If the first login fails

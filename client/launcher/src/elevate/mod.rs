@@ -20,6 +20,12 @@ pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_HOSTS_READ: i32 = 10;
 pub const EXIT_HOSTS_BACKUP: i32 = 11;
 pub const EXIT_HOSTS_WRITE: i32 = 12;
+/// The hosts file is right, but Windows' DNS cache could not be emptied.
+pub const EXIT_HOSTS_NO_FLUSH: i32 = 13;
+/// The hosts file has the read-only attribute: nothing was changed.
+pub const EXIT_HOSTS_READ_ONLY: i32 = 14;
+/// The replace failed and the hosts file is missing afterwards; copying the backup back failed too.
+pub const EXIT_HOSTS_LOST: i32 = 15;
 pub const EXIT_CA_READ: i32 = 20;
 pub const EXIT_CA_NOT_A_CERTIFICATE: i32 = 21;
 pub const EXIT_CA_FINGERPRINT: i32 = 22;
@@ -38,6 +44,36 @@ pub enum Mode {
     HostsAdd,
     /// Elevated helper: check the CA certificate file against the fingerprint and import it.
     TrustCa { file: PathBuf, sha256: String },
+}
+
+/// The helper's exit code: the `result` (one of the codes above, below 256) plus Windows' error number × 256, when
+/// one is known and fits (an HRESULT `0x8007xxxx` counts as `xxxx`; an error of 2^23 or more is left out).
+pub fn exit_code(result: i32, error: Option<i32>) -> i32 {
+    match error.map(crate::winutil::win32_code) {
+        Some(e) if (1..1 << 23).contains(&e) => result + (e << 8),
+        _ => result,
+    }
+}
+
+/// The two parts of a helper's exit code: the result and Windows' error number, if one was packed. A negative code
+/// (a crash, for example) has no parts: it is returned as it is, without an error.
+pub fn split_code(code: i32) -> (i32, Option<i32>) {
+    if code < 0 {
+        return (code, None);
+    }
+    (code & 0xFF, Some(code >> 8).filter(|&e| e != 0))
+}
+
+/// ": <Windows' text> (os error N)" for a packed error, nothing without one.
+pub fn because(error: Option<i32>) -> String {
+    error
+        .map(|e| format!(": {}", std::io::Error::from_raw_os_error(e)))
+        .unwrap_or_default()
+}
+
+/// What the window says about an exit code it does not know.
+pub fn unexpected(code: i32) -> String {
+    format!("The administrator helper ended with code 0x{:08X}.", code as u32)
 }
 
 /// `None` for anything that is not exactly one of the modes.
@@ -186,6 +222,9 @@ mod tests {
             EXIT_HOSTS_READ,
             EXIT_HOSTS_BACKUP,
             EXIT_HOSTS_WRITE,
+            EXIT_HOSTS_NO_FLUSH,
+            EXIT_HOSTS_READ_ONLY,
+            EXIT_HOSTS_LOST,
             EXIT_CA_READ,
             EXIT_CA_NOT_A_CERTIFICATE,
             EXIT_CA_FINGERPRINT,
@@ -199,5 +238,26 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), codes.len());
+        assert!(codes.iter().all(|&c| (0..256).contains(&c))); // a Windows error fits above them
+    }
+
+    #[test]
+    fn an_exit_code_carries_the_windows_error_and_splits_back() {
+        assert_eq!(exit_code(EXIT_HOSTS_WRITE, Some(5)), 12 + 5 * 256);
+        assert_eq!(split_code(12 + 5 * 256), (EXIT_HOSTS_WRITE, Some(5)));
+        assert_eq!(exit_code(EXIT_CA_IMPORT, Some(0x8007_0005u32 as i32)), 27 + 5 * 256); // HRESULT reduced
+        assert_eq!(exit_code(EXIT_HOSTS_READ, None), EXIT_HOSTS_READ);
+        assert_eq!(split_code(EXIT_HOSTS_READ), (EXIT_HOSTS_READ, None));
+        assert_eq!(exit_code(EXIT_HOSTS_WRITE, Some(1 << 23)), EXIT_HOSTS_WRITE); // too large: left out
+        assert_eq!(exit_code(EXIT_CA_IMPORT, Some(0x800B_0109u32 as i32)), EXIT_CA_IMPORT); // not a Windows error
+        assert_eq!(split_code((1 << 23) - 1 << 8 | 12), (12, Some((1 << 23) - 1)));
+        let crash = 0xC000_0005u32 as i32;
+        assert_eq!(split_code(crash), (crash, None));
+        assert_eq!(
+            unexpected(crash),
+            "The administrator helper ended with code 0xC0000005."
+        );
+        assert_eq!(because(None), "");
+        assert_eq!(because(Some(5)), format!(": {}", std::io::Error::from_raw_os_error(5)));
     }
 }

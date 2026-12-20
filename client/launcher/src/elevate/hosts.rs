@@ -1,13 +1,25 @@
 //! The hosts fix: point the portal name at this PC. `<System32>\drivers\etc\hosts` is backed up, every active
-//! line whose only host name is the portal is removed, and one line is appended.
+//! line whose only host name is the portal is removed, and one line is appended. The new text is written to a
+//! temporary file and swapped in with `ReplaceFileW`, so the hosts file is never left half written.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use super::{Outcome, EXIT_HOSTS_BACKUP, EXIT_HOSTS_READ, EXIT_HOSTS_WRITE, EXIT_OK};
-use crate::winutil::system_directory;
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
+
+use super::{
+    because, exit_code, split_code, unexpected, Outcome, EXIT_HOSTS_BACKUP, EXIT_HOSTS_LOST, EXIT_HOSTS_NO_FLUSH,
+    EXIT_HOSTS_READ, EXIT_HOSTS_READ_ONLY, EXIT_HOSTS_WRITE, EXIT_OK,
+};
+use crate::winutil::{io_error, system_directory, wide_os};
 use crate::PORTAL;
+
+/// The backup's file name, beside the hosts file.
+pub const BACKUP: &str = "hosts.wowforever.bak";
+/// The temporary file's name, beside the hosts file.
+const TEMP: &str = "hosts.wowforever.tmp";
 
 /// The comment that marks the launcher's line.
 pub const MARK: &str = "# wow-forever-launcher";
@@ -65,26 +77,87 @@ pub fn hosts_path() -> PathBuf {
     system_directory().join(r"drivers\etc\hosts")
 }
 
-/// Backs the file up to `hosts.wowforever.bak` beside it, rewrites it, and (when asked) empties the DNS cache.
-/// Returns the helper's exit code.
+/// How the new text is put in place: `replace(hosts, temporary, backup)`. On the PC it is `ReplaceFileW`; the tests
+/// substitute the failures Microsoft documents.
+pub type Replace = dyn Fn(&Path, &Path, &Path) -> io::Result<()>;
+
+/// `ReplaceFileW`, always with the backup name: Microsoft documents that without one, error 1176
+/// (`ERROR_UNABLE_TO_MOVE_REPLACEMENT`) can leave the original gone; with one, both files keep their names. The
+/// original file itself becomes the backup, and the hosts file keeps its permissions and attributes.
+fn replace_file(hosts: &Path, temp: &Path, backup: &Path) -> io::Result<()> {
+    let (hosts, temp, backup) = (
+        wide_os(hosts.as_os_str()),
+        wide_os(temp.as_os_str()),
+        wide_os(backup.as_os_str()),
+    );
+    unsafe {
+        ReplaceFileW(
+            PCWSTR(hosts.as_ptr()),
+            PCWSTR(temp.as_ptr()),
+            PCWSTR(backup.as_ptr()),
+            REPLACE_FILE_FLAGS(0),
+            None,
+            None,
+        )
+    }
+    .map_err(|e| io_error(&e))
+}
+
+/// Backs the file up to `hosts.wowforever.bak` beside it, puts the fixed text in place, and (when asked) empties the
+/// DNS cache. Returns the helper's exit code (with Windows' error packed in, see `exit_code`).
 pub fn apply(path: &Path, flush: bool) -> i32 {
+    apply_with(path, flush, &replace_file)
+}
+
+pub fn apply_with(path: &Path, flush: bool, replace: &Replace) -> i32 {
     let current = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-        Err(_) => return EXIT_HOSTS_READ,
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return exit_code(EXIT_HOSTS_READ, e.raw_os_error()),
     };
-    if fs::write(path.with_file_name("hosts.wowforever.bak"), &current).is_err() {
-        return EXIT_HOSTS_BACKUP;
+    let backup = path.with_file_name(BACKUP);
+    if current.is_none() && backup.exists() {
+        // the hosts file is gone and its backup is there (an earlier fix could not put it back): the backup may be
+        // the only copy of the original, so nothing is written; the message says how to put it back
+        return EXIT_HOSTS_LOST;
     }
-    if fs::write(path, edit(&current)).is_err() {
-        return EXIT_HOSTS_WRITE;
+    let wanted = edit(current.as_deref().unwrap_or_default());
+    if current.as_deref() == Some(wanted.as_slice()) {
+        // nothing to change: neither the file nor its backup is touched, so a retry can never replace the backup
+        // of the original file with the fixed one
+        return flushed(flush);
     }
-    if flush {
-        unsafe {
-            DnsFlushResolverCache();
-        }
+    if current.is_some() && fs::metadata(path).map_or(false, |m| m.permissions().readonly()) {
+        return EXIT_HOSTS_READ_ONLY;
     }
-    EXIT_OK
+    if let Err(e) = fs::write(&backup, current.as_deref().unwrap_or_default()) {
+        return exit_code(EXIT_HOSTS_BACKUP, e.raw_os_error());
+    }
+    let temp = path.with_file_name(TEMP);
+    let placed = fs::write(&temp, &wanted).and_then(|()| match current {
+        Some(_) => replace(path, &temp, &backup),
+        None => fs::rename(&temp, path), // no hosts file yet: nothing to replace
+    });
+    let code = match placed {
+        Ok(()) => flushed(flush),
+        // the replace may have moved the original away (error 1177 leaves it under the backup name): put it back
+        Err(e) if !path.exists() => match fs::copy(&backup, path) {
+            Ok(_) => exit_code(EXIT_HOSTS_WRITE, e.raw_os_error()),
+            Err(_) => exit_code(EXIT_HOSTS_LOST, e.raw_os_error()),
+        },
+        Err(e) => exit_code(EXIT_HOSTS_WRITE, e.raw_os_error()),
+    };
+    let _ = fs::remove_file(&temp); // only now: after the hosts path was checked
+    code
+}
+
+/// Empties the DNS cache when asked: `EXIT_OK`, or `EXIT_HOSTS_NO_FLUSH` when Windows refused.
+fn flushed(flush: bool) -> i32 {
+    if flush && unsafe { DnsFlushResolverCache() } == 0 {
+        EXIT_HOSTS_NO_FLUSH
+    } else {
+        EXIT_OK
+    }
 }
 
 /// The elevated task `--hosts-add`.
@@ -92,22 +165,58 @@ pub fn run() -> i32 {
     apply(&hosts_path(), true)
 }
 
-/// What the status line says after the helper.
+/// What the status line says after the helper: Windows' own text where the helper packed an error, and a hint only
+/// for the errors it is true for.
 pub fn message(outcome: &Outcome) -> String {
-    match outcome {
-        Outcome::Exit(EXIT_OK) => "The hosts file now points the portal at this PC.".to_string(),
-        Outcome::Cancelled => "Nothing was changed (the administrator prompt was cancelled).".to_string(),
-        Outcome::Exit(EXIT_HOSTS_READ) => "The hosts file could not be read: nothing was changed.".to_string(),
-        Outcome::Exit(EXIT_HOSTS_BACKUP) => {
-            "The backup hosts.wowforever.bak could not be written: the hosts file was not changed.".to_string()
+    let code = match outcome {
+        Outcome::Cancelled => return "Nothing was changed (the administrator prompt was cancelled).".to_string(),
+        Outcome::Failed(e) => return format!("The administrator helper could not be started: {e}"),
+        Outcome::Exit(code) => *code,
+    };
+    let (result, error) = split_code(code);
+    let why = because(error);
+    match result {
+        EXIT_OK => "The hosts file now points the portal at this PC.".to_string(),
+        EXIT_HOSTS_READ => format!("The hosts file could not be read{why}. Nothing was changed."),
+        EXIT_HOSTS_BACKUP => format!("The backup {BACKUP} could not be written{why}. The hosts file was not changed."),
+        EXIT_HOSTS_WRITE => {
+            let mut text = format!("The hosts file could not be written{why}. The hosts file was not changed.");
+            if matches!(error, Some(5) | Some(32)) {
+                text.push_str(&format!(
+                    " Antivirus may block it (for example as \"HostsFileHijack\"): allow WoWForeverLauncher.exe to \
+                     change the hosts file and press the button again, or add this line yourself as administrator: \
+                     127.0.0.1 {PORTAL}"
+                ));
+            }
+            text
         }
-        Outcome::Exit(EXIT_HOSTS_WRITE) => format!(
-            "The hosts file could not be written; antivirus may block it (for example as \"HostsFileHijack\"). \
-             Allow WoWForeverLauncher.exe to change the hosts file in your antivirus and press the button again, \
-             or add this line yourself as administrator: 127.0.0.1 {PORTAL}"
-        ),
-        Outcome::Exit(code) => format!("The hosts fix failed (code {code})."),
-        Outcome::Failed(e) => format!("The administrator helper could not be started: {e}"),
+        EXIT_HOSTS_NO_FLUSH => "The hosts file now points the portal at this PC, but Windows' DNS cache could not be \
+                                emptied: run `ipconfig /flushdns` or wait a few minutes, then press Play."
+            .to_string(),
+        EXIT_HOSTS_READ_ONLY => "The hosts file is read-only: clear Read-only in its Properties (or in the tool that \
+                                 set it), then press the button again."
+            .to_string(),
+        EXIT_HOSTS_LOST => {
+            let hosts = hosts_path();
+            let backup = hosts.with_file_name(BACKUP);
+            if error.is_some() {
+                format!(
+                    "The hosts file could not be replaced{why} and is now missing: as administrator, copy {} back to \
+                     {}.",
+                    backup.display(),
+                    hosts.display()
+                )
+            } else {
+                // found so at the start (an earlier fix could not put it back): nothing was written
+                format!(
+                    "The hosts file is missing and its backup is there: as administrator, copy {} back to {}, then \
+                     press the button again.",
+                    backup.display(),
+                    hosts.display()
+                )
+            }
+        }
+        _ => unexpected(code),
     }
 }
 
@@ -204,19 +313,177 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_write_is_reported_and_the_file_stays_as_it_was() {
+    fn a_read_only_hosts_file_is_reported_and_nothing_is_written() {
         let dir = TempDir::new();
         let hosts = dir.path().join("hosts");
         fs::write(&hosts, b"127.0.0.1 localhost\r\n").unwrap();
         let mut permissions = fs::metadata(&hosts).unwrap().permissions();
-        permissions.set_readonly(true); // stands in for antivirus that blocks the write
+        permissions.set_readonly(true);
         fs::set_permissions(&hosts, permissions.clone()).unwrap();
 
-        assert_eq!(apply(&hosts, false), EXIT_HOSTS_WRITE);
+        assert_eq!(apply(&hosts, false), EXIT_HOSTS_READ_ONLY);
         assert_eq!(fs::read(&hosts).unwrap(), b"127.0.0.1 localhost\r\n");
+        assert!(!dir.path().join(BACKUP).exists() && !dir.path().join(TEMP).exists());
 
         permissions.set_readonly(false); // so that the temp folder can be removed
         fs::set_permissions(&hosts, permissions).unwrap();
+    }
+
+    const ORIGINAL: &[u8] = b"127.0.0.1 localhost\r\n198.51.100.10 trinity.actual.battle.net\r\n";
+
+    fn hosts_with_original() -> (TempDir, PathBuf) {
+        let dir = TempDir::new();
+        let hosts = dir.path().join("hosts");
+        fs::write(&hosts, ORIGINAL).unwrap();
+        (dir, hosts)
+    }
+
+    #[test]
+    fn replace_file_puts_the_fix_in_place_and_keeps_the_original_as_the_backup() {
+        let (dir, hosts) = hosts_with_original();
+        assert_eq!(apply(&hosts, false), EXIT_OK); // the real ReplaceFileW, in a temp folder
+        assert_eq!(
+            fs::read(&hosts).unwrap(),
+            joined(&[b"127.0.0.1 localhost\r\n", LINE, b"\r\n"])
+        );
+        assert_eq!(fs::read(dir.path().join(BACKUP)).unwrap(), ORIGINAL);
+        assert!(!dir.path().join(TEMP).exists());
+    }
+
+    #[test]
+    fn applying_twice_keeps_the_backup_of_the_original() {
+        let (dir, hosts) = hosts_with_original();
+        assert_eq!(apply(&hosts, false), EXIT_OK);
+        let fixed = fs::read(&hosts).unwrap();
+        assert_eq!(apply(&hosts, false), EXIT_OK); // nothing to change: neither file is touched
+        assert_eq!(fs::read(&hosts).unwrap(), fixed);
+        assert_eq!(fs::read(dir.path().join(BACKUP)).unwrap(), ORIGINAL);
+    }
+
+    #[test]
+    fn a_replace_that_keeps_both_names_leaves_the_original() {
+        // error 1176 with a backup name: the replaced and the replacement file keep their names
+        let (dir, hosts) = hosts_with_original();
+        let refuse = |_: &Path, _: &Path, _: &Path| Err(io::Error::from_raw_os_error(1176));
+        let code = apply_with(&hosts, false, &refuse);
+        assert_eq!(split_code(code), (EXIT_HOSTS_WRITE, Some(1176)));
+        assert_eq!(fs::read(&hosts).unwrap(), ORIGINAL);
+        assert!(!dir.path().join(TEMP).exists());
+    }
+
+    #[test]
+    fn a_replace_that_moves_the_original_away_is_undone() {
+        // error 1177: the original is left under the backup name, the hosts path is empty
+        let (dir, hosts) = hosts_with_original();
+        let move_away = |hosts: &Path, _: &Path, backup: &Path| {
+            fs::rename(hosts, backup).unwrap();
+            Err(io::Error::from_raw_os_error(1177))
+        };
+        let code = apply_with(&hosts, false, &move_away);
+        assert_eq!(split_code(code), (EXIT_HOSTS_WRITE, Some(1177)));
+        assert_eq!(fs::read(&hosts).unwrap(), ORIGINAL); // copied back from the backup
+        assert_eq!(fs::read(dir.path().join(BACKUP)).unwrap(), ORIGINAL);
+        assert!(!dir.path().join(TEMP).exists());
+    }
+
+    #[test]
+    fn a_retry_after_a_lost_hosts_file_keeps_the_backup_of_the_original() {
+        use std::cell::RefCell;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::rc::Rc;
+        let (dir, hosts) = hosts_with_original();
+        let lock: Rc<RefCell<Option<fs::File>>> = Rc::new(RefCell::new(None));
+        let held = lock.clone(); // `Replace` takes a closure that borrows nothing
+        let move_away_and_hold = move |hosts: &Path, _: &Path, backup: &Path| {
+            fs::rename(hosts, backup).unwrap(); // error 1177: the original is left under the backup name
+                                                // held open without sharing (as antivirus might): the copy back fails
+            *held.borrow_mut() = Some(fs::OpenOptions::new().read(true).share_mode(0).open(backup).unwrap());
+            Err(io::Error::from_raw_os_error(1177))
+        };
+        let code = apply_with(&hosts, false, &move_away_and_hold);
+        assert_eq!(split_code(code), (EXIT_HOSTS_LOST, Some(1177)));
+        drop(lock.borrow_mut().take()); // released: a retry could now write over the backup
+        assert_eq!(apply(&hosts, false), EXIT_HOSTS_LOST); // the retry writes nothing
+        assert!(!hosts.exists());
+        assert_eq!(fs::read(dir.path().join(BACKUP)).unwrap(), ORIGINAL); // the only copy of the original
+        assert!(!dir.path().join(TEMP).exists());
+    }
+
+    #[test]
+    fn a_hosts_file_that_cannot_be_put_back_is_reported_as_lost() {
+        let (dir, hosts) = hosts_with_original();
+        let lose_both = |hosts: &Path, _: &Path, backup: &Path| {
+            fs::remove_file(hosts).unwrap();
+            fs::remove_file(backup).unwrap();
+            Err(io::Error::from_raw_os_error(1177))
+        };
+        let code = apply_with(&hosts, false, &lose_both);
+        assert_eq!(split_code(code), (EXIT_HOSTS_LOST, Some(1177)));
+        assert!(!dir.path().join(TEMP).exists());
+    }
+
+    #[test]
+    fn messages_give_windows_text_and_each_hint_only_for_its_errors() {
+        let os = |n: i32| io::Error::from_raw_os_error(n).to_string();
+        let say = |code: i32| message(&Outcome::Exit(code));
+        assert_eq!(say(EXIT_OK), "The hosts file now points the portal at this PC.");
+        assert_eq!(
+            say(exit_code(EXIT_HOSTS_READ, Some(32))),
+            format!("The hosts file could not be read: {}. Nothing was changed.", os(32))
+        );
+        assert_eq!(
+            say(EXIT_HOSTS_READ),
+            "The hosts file could not be read. Nothing was changed."
+        );
+        assert_eq!(
+            say(exit_code(EXIT_HOSTS_BACKUP, Some(5))),
+            format!(
+                "The backup hosts.wowforever.bak could not be written: {}. The hosts file was not changed.",
+                os(5)
+            )
+        );
+        for antivirus in [5, 32] {
+            let text = say(exit_code(EXIT_HOSTS_WRITE, Some(antivirus)));
+            assert!(
+                text.starts_with(&format!(
+                    "The hosts file could not be written: {}. The hosts file was not changed. Antivirus may block it",
+                    os(antivirus)
+                )),
+                "{text}"
+            );
+            assert!(text.ends_with("127.0.0.1 trinity.actual.battle.net"), "{text}");
+        }
+        assert_eq!(
+            say(exit_code(EXIT_HOSTS_WRITE, Some(1176))),
+            format!(
+                "The hosts file could not be written: {}. The hosts file was not changed.",
+                os(1176)
+            )
+        );
+        assert!(say(EXIT_HOSTS_NO_FLUSH).contains("run `ipconfig /flushdns` or wait a few minutes, then press Play."));
+        assert!(say(EXIT_HOSTS_READ_ONLY).starts_with("The hosts file is read-only: clear Read-only"));
+        let lost = say(exit_code(EXIT_HOSTS_LOST, Some(1177)));
+        let hosts = hosts_path();
+        assert!(
+            lost.ends_with(&format!(
+                "and is now missing: as administrator, copy {} back to {}.",
+                hosts.with_file_name(BACKUP).display(),
+                hosts.display()
+            )),
+            "{lost}"
+        );
+        assert_eq!(
+            say(EXIT_HOSTS_LOST),
+            format!(
+                "The hosts file is missing and its backup is there: as administrator, copy {} back to {}, then press \
+                 the button again.",
+                hosts.with_file_name(BACKUP).display(),
+                hosts.display()
+            )
+        );
+        assert_eq!(say(99), "The administrator helper ended with code 0x00000063.");
+        assert!(message(&Outcome::Cancelled).contains("cancelled"));
+        assert!(message(&Outcome::Failed("no".into())).contains("could not be started: no"));
     }
 
     #[test]
@@ -236,20 +503,5 @@ mod tests {
         );
         assert!(path.ends_with(r"drivers\etc\hosts"), "{}", path.display());
         assert_eq!(path, system.join("drivers").join("etc").join("hosts"));
-    }
-
-    #[test]
-    fn the_window_gets_a_message_for_every_outcome() {
-        assert!(message(&Outcome::Exit(EXIT_OK)).contains("now points the portal at this PC"));
-        assert!(message(&Outcome::Cancelled).contains("Nothing was changed"));
-        let blocked = message(&Outcome::Exit(EXIT_HOSTS_WRITE));
-        assert!(
-            blocked.contains("antivirus") && blocked.contains("127.0.0.1 trinity.actual.battle.net"),
-            "{blocked}"
-        );
-        assert!(message(&Outcome::Exit(EXIT_HOSTS_READ)).contains("could not be read"));
-        assert!(message(&Outcome::Exit(EXIT_HOSTS_BACKUP)).contains("backup"));
-        assert!(message(&Outcome::Exit(99)).contains("code 99"));
-        assert!(message(&Outcome::Failed("no".into())).contains("could not be started: no"));
     }
 }

@@ -2,6 +2,7 @@
 //! close button does; when a failed save is told; the Resolution list. No window is needed for any of it.
 
 use crate::check::Status;
+use crate::elevate::{self, Outcome};
 use crate::keys::GameProcess;
 use crate::session::{Event, StartError};
 use crate::settings::Resolution;
@@ -84,6 +85,30 @@ pub fn play_stopper(status: &Status) -> Option<StatusView> {
     match status {
         Status::Ports(_) => Some(view_of_status(status)),
         _ => None,
+    }
+}
+
+/// The status line after a fix's helper did not simply succeed. `text`: the helper's message; `fix`: the button's
+/// fix before. A cancelled prompt is amber and the fix can be tried again; code 13 (hosts fixed, DNS cache not
+/// emptied) is amber and the button plays (Play checks the portal again; a second elevated edit would only risk the
+/// backup); any other failure is red and keeps the fix.
+pub fn view_of_helper(outcome: &Outcome, text: String, fix: Fix) -> StatusView {
+    match outcome {
+        Outcome::Cancelled => StatusView {
+            dot: Dot::Amber,
+            text,
+            fix,
+        },
+        Outcome::Exit(code) if elevate::split_code(*code).0 == elevate::EXIT_HOSTS_NO_FLUSH => StatusView {
+            dot: Dot::Amber,
+            text,
+            fix: Fix::None,
+        },
+        _ => StatusView {
+            dot: Dot::Red,
+            text,
+            fix,
+        },
     }
 }
 
@@ -329,6 +354,41 @@ mod tests {
         ] {
             assert_eq!(play_stopper(&goes_on), None, "{goes_on:?}");
         }
+    }
+
+    #[test]
+    fn after_a_helper_the_dot_and_the_button_say_what_is_left() {
+        let text = || "why".to_string();
+        assert_eq!(
+            view_of_helper(&Outcome::Cancelled, text(), Fix::Hosts),
+            StatusView {
+                dot: Dot::Amber,
+                text: text(),
+                fix: Fix::Hosts
+            }
+        );
+        // hosts fixed, DNS cache not emptied: the button plays, no second elevated edit
+        assert_eq!(
+            view_of_helper(&Outcome::Exit(elevate::EXIT_HOSTS_NO_FLUSH), text(), Fix::Hosts),
+            StatusView {
+                dot: Dot::Amber,
+                text: text(),
+                fix: Fix::None
+            }
+        );
+        let failed = elevate::exit_code(elevate::EXIT_HOSTS_WRITE, Some(5));
+        assert_eq!(
+            view_of_helper(&Outcome::Exit(failed), text(), Fix::Hosts),
+            StatusView {
+                dot: Dot::Red,
+                text: text(),
+                fix: Fix::Hosts
+            }
+        );
+        assert_eq!(
+            view_of_helper(&Outcome::Failed("x".into()), text(), Fix::Ca).fix,
+            Fix::Ca
+        );
     }
 
     #[test]

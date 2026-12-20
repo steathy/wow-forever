@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::layout::{self, Item, Kind};
-use super::logic::{Dot, Fix, StatusView};
+use super::logic::{self, Fix};
 use super::{controls, dialogs, App, Note};
 use crate::elevate::{self, cacert, hosts, Outcome};
 use crate::winutil::wide;
@@ -69,13 +69,8 @@ impl App {
             HelperTask::Hosts => hosts::message(&outcome),
             HelperTask::Ca => cacert::message(&outcome),
         };
-        let fix = self.view.borrow().fix; // the button keeps its fix: it can be tried again
-        let dot = if outcome == Outcome::Cancelled {
-            Dot::Amber
-        } else {
-            Dot::Red
-        };
-        self.set_view(StatusView { dot, text, fix });
+        let fix = self.view.borrow().fix; // the button's fix before the helper
+        self.set_view(logic::view_of_helper(&outcome, text, fix));
     }
 }
 
