@@ -1,0 +1,360 @@
+//! What the window shows: the status line for a check result, a failed start and a session event; what the
+//! close button does; the Resolution list. No window is needed for any of it.
+
+use crate::check::Status;
+use crate::session::{Event, StartError};
+use crate::settings::Resolution;
+
+/// The status line's dot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dot {
+    Grey,
+    Green,
+    Amber,
+    Red,
+}
+
+/// The button beside the status line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fix {
+    None,
+    /// "Fix hosts…": the hosts line, through one UAC prompt.
+    Hosts,
+    /// "Trust CA…": the certificate dialog, then one UAC prompt.
+    Ca,
+}
+
+/// Everything the status line shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusView {
+    pub dot: Dot,
+    pub text: String,
+    pub fix: Fix,
+}
+
+impl StatusView {
+    /// A status without a fix button.
+    pub fn new(dot: Dot, text: impl Into<String>) -> StatusView {
+        StatusView {
+            dot,
+            text: text.into(),
+            fix: Fix::None,
+        }
+    }
+}
+
+/// Shown while a check runs.
+pub const CHECKING: &str = "Checking…";
+
+pub fn view_of_status(status: &Status) -> StatusView {
+    let (dot, fix) = match status {
+        Status::Ready => (Dot::Green, Fix::None),
+        Status::NoServer => (Dot::Grey, Fix::None),
+        Status::BadServer(_) | Status::Unreachable(_) => (Dot::Red, Fix::None),
+        Status::NeedHosts(_) => (Dot::Red, Fix::Hosts),
+        Status::NeedCa(_) => (Dot::Red, Fix::Ca),
+    };
+    StatusView {
+        dot,
+        text: status.text(),
+        fix,
+    }
+}
+
+pub fn view_of_start_error(error: &StartError) -> StatusView {
+    let fix = if matches!(error, StartError::Portal(_)) {
+        Fix::Hosts
+    } else {
+        Fix::None
+    };
+    StatusView {
+        dot: Dot::Red,
+        text: error.text(),
+        fix,
+    }
+}
+
+/// The status line while a session runs (spec section 5, step 6).
+pub fn view_of_event(event: &Event, server: &str) -> StatusView {
+    match event {
+        Event::Connected => StatusView::new(Dot::Amber, "The game connected through the relay."),
+        Event::RelayError(e) => StatusView::new(Dot::Red, format!("Relay: could not reach {server} on port {e}")),
+        Event::KeyWritten => StatusView::new(
+            Dot::Green,
+            "Server key written. If the first login fails, log in again without closing the game.",
+        ),
+        Event::KeyRewritten => StatusView::new(Dot::Green, "The game put its own key back: server key written again."),
+        Event::WriteFailed => StatusView::new(
+            Dot::Red,
+            "Could not write the server key into the game (does it run as administrator?).",
+        ),
+        Event::SeveralTables(n) => {
+            StatusView::new(Dot::Amber, format!("{n} key tables found: waiting for one key table."))
+        }
+        Event::Ended => StatusView::new(Dot::Grey, "The game was closed."),
+    }
+}
+
+/// The status line right after a session started.
+pub fn running_text(pid: u32) -> String {
+    format!(
+        "Game running (process {pid}). Log in: the login goes through the launcher, and the server key is written \
+         when you press Log in."
+    )
+}
+
+/// The dot's colour as a COLORREF (0x00BBGGRR).
+pub fn dot_color(dot: Dot) -> u32 {
+    match dot {
+        Dot::Grey => 0x008C8C8C,
+        Dot::Green => 0x003C9600,
+        Dot::Amber => 0x000096DC,
+        Dot::Red => 0x002828C8,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Close the window and end the launcher.
+    Exit,
+    /// Hide to the tray. `notice`: tell the user that the relay and the key watcher keep running.
+    /// `exit_when_game_ends`: the user wanted to close, so the launcher exits when the game does.
+    Hide { notice: bool, exit_when_game_ends: bool },
+}
+
+/// What the close button (X) does. While the game runs the window always hides; otherwise the tray checkbox
+/// decides.
+pub fn on_close(game_running: bool, tray_on_close: bool, notice_shown: bool) -> CloseAction {
+    if game_running {
+        CloseAction::Hide {
+            notice: !notice_shown,
+            exit_when_game_ends: !tray_on_close,
+        }
+    } else if tray_on_close {
+        CloseAction::Hide {
+            notice: false,
+            exit_when_game_ends: false,
+        }
+    } else {
+        CloseAction::Exit
+    }
+}
+
+/// The Resolution list: "System (W×H)" first, then the monitor's modes; a saved size the monitor no longer
+/// offers is kept at the end. Returns the labels, their values, and the index of the saved one.
+pub fn resolution_items(
+    current: (u32, u32),
+    modes: &[(u32, u32)],
+    saved: Resolution,
+) -> (Vec<String>, Vec<Resolution>, usize) {
+    let mut labels = vec![format!("System ({}×{})", current.0, current.1)];
+    let mut values = vec![Resolution::System];
+    for &(w, h) in modes {
+        labels.push(format!("{w}×{h}"));
+        values.push(Resolution::Size(w, h));
+    }
+    if let Resolution::Size(w, h) = saved {
+        if !values.contains(&saved) {
+            labels.push(format!("{w}×{h}"));
+            values.push(saved);
+        }
+    }
+    let selected = values.iter().position(|value| *value == saved).unwrap_or(0);
+    (labels, values, selected)
+}
+
+/// The Resolution list is greyed while Full screen is chosen and the client ignores GxFullscreenResolution.
+pub fn resolution_enabled(fullscreen: bool, fullscreen_resolution: bool) -> bool {
+    !fullscreen || fullscreen_resolution
+}
+
+/// The tray icon's tooltip.
+pub fn tray_tip(game_running: bool) -> &'static str {
+    if game_running {
+        "WoW Forever Launcher: the game is running"
+    } else {
+        "WoW Forever Launcher"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_check_result_becomes_a_dot_a_text_and_its_fix() {
+        assert_eq!(view_of_status(&Status::Ready).dot, Dot::Green);
+        assert_eq!(view_of_status(&Status::Ready).fix, Fix::None);
+        assert_eq!(
+            view_of_status(&Status::NoServer),
+            StatusView::new(Dot::Grey, "Enter the server's address.")
+        );
+        assert_eq!(
+            view_of_status(&Status::BadServer("why".into())),
+            StatusView::new(Dot::Red, "why")
+        );
+        assert_eq!(
+            view_of_status(&Status::NeedHosts("why".into())),
+            StatusView {
+                dot: Dot::Red,
+                text: "why".into(),
+                fix: Fix::Hosts
+            }
+        );
+        let ca = view_of_status(&Status::NeedCa("198.51.100.10:1119: x".into()));
+        assert_eq!((ca.dot, ca.fix), (Dot::Red, Fix::Ca));
+        assert!(ca.text.contains("not trusted on this PC"));
+        let down = view_of_status(&Status::Unreachable("198.51.100.10:1119: refused".into()));
+        assert_eq!((down.dot, down.fix), (Dot::Red, Fix::None));
+        assert!(down.text.starts_with("Server not reachable: "));
+    }
+
+    #[test]
+    fn a_failed_start_is_red_and_only_the_portal_offers_the_hosts_fix() {
+        let portal = view_of_start_error(&StartError::Portal("why".into()));
+        assert_eq!(
+            portal,
+            StatusView {
+                dot: Dot::Red,
+                text: "why".into(),
+                fix: Fix::Hosts
+            }
+        );
+        for error in [
+            StartError::Check("why".into()),
+            StartError::SeveralGames(2),
+            StartError::PortBusy(1119),
+            StartError::Open,
+        ] {
+            let view = view_of_start_error(&error);
+            assert_eq!((view.dot, view.fix), (Dot::Red, Fix::None), "{error:?}");
+            assert_eq!(view.text, error.text());
+        }
+    }
+
+    #[test]
+    fn the_status_line_follows_the_session() {
+        let server = "198.51.100.10";
+        let view = |event: Event| view_of_event(&event, server);
+        assert_eq!(
+            view(Event::Connected),
+            StatusView::new(Dot::Amber, "The game connected through the relay.")
+        );
+        assert_eq!(view(Event::KeyWritten).dot, Dot::Green);
+        assert!(view(Event::KeyWritten).text.contains("Server key written"));
+        assert!(view(Event::KeyWritten)
+            .text
+            .contains("If the first login fails, log in again"));
+        assert_eq!(view(Event::KeyRewritten).dot, Dot::Green);
+        assert!(view(Event::KeyRewritten).text.contains("put its own key back"));
+        assert_eq!(view(Event::WriteFailed).dot, Dot::Red);
+        assert!(view(Event::WriteFailed).text.contains("does it run as administrator?"));
+        assert_eq!(
+            view(Event::SeveralTables(2)),
+            StatusView::new(Dot::Amber, "2 key tables found: waiting for one key table.")
+        );
+        assert_eq!(
+            view(Event::RelayError("1119: refused".into())),
+            StatusView::new(Dot::Red, "Relay: could not reach 198.51.100.10 on port 1119: refused")
+        );
+        assert_eq!(view(Event::Ended), StatusView::new(Dot::Grey, "The game was closed."));
+        assert!(running_text(4242).contains("process 4242") && running_text(4242).contains("Log in"));
+    }
+
+    #[test]
+    fn dots_have_four_different_colours() {
+        let mut colours = vec![
+            dot_color(Dot::Grey),
+            dot_color(Dot::Green),
+            dot_color(Dot::Amber),
+            dot_color(Dot::Red),
+        ];
+        colours.dedup();
+        assert_eq!(colours.len(), 4);
+        assert_eq!(dot_color(Dot::Red), 0x002828C8); // COLORREF is 0x00BBGGRR: red 200, green 40, blue 40
+    }
+
+    #[test]
+    fn the_close_button_follows_the_game_and_the_tray_checkbox() {
+        // no game: the checkbox decides
+        assert_eq!(on_close(false, false, false), CloseAction::Exit);
+        assert_eq!(
+            on_close(false, true, false),
+            CloseAction::Hide {
+                notice: false,
+                exit_when_game_ends: false
+            }
+        );
+        // a game runs: always hide; the first time with a notice
+        assert_eq!(
+            on_close(true, true, false),
+            CloseAction::Hide {
+                notice: true,
+                exit_when_game_ends: false
+            }
+        );
+        assert_eq!(
+            on_close(true, true, true),
+            CloseAction::Hide {
+                notice: false,
+                exit_when_game_ends: false
+            }
+        );
+        // a game runs and the checkbox is off: hide now, exit when the game ends (the tray rule)
+        assert_eq!(
+            on_close(true, false, false),
+            CloseAction::Hide {
+                notice: true,
+                exit_when_game_ends: true
+            }
+        );
+        assert_eq!(
+            on_close(true, false, true),
+            CloseAction::Hide {
+                notice: false,
+                exit_when_game_ends: true
+            }
+        );
+    }
+
+    #[test]
+    fn the_resolution_list_starts_with_system_and_selects_the_saved_one() {
+        let modes = [(2560, 1440), (1920, 1080)];
+        let (labels, values, selected) = resolution_items((2560, 1440), &modes, Resolution::System);
+        assert_eq!(labels, vec!["System (2560×1440)", "2560×1440", "1920×1080"]);
+        assert_eq!(
+            values,
+            vec![
+                Resolution::System,
+                Resolution::Size(2560, 1440),
+                Resolution::Size(1920, 1080)
+            ]
+        );
+        assert_eq!(selected, 0);
+        assert_eq!(
+            resolution_items((2560, 1440), &modes, Resolution::Size(1920, 1080)).2,
+            2
+        );
+    }
+
+    #[test]
+    fn a_saved_resolution_the_monitor_no_longer_offers_stays_in_the_list() {
+        let (labels, values, selected) = resolution_items((1920, 1080), &[(1920, 1080)], Resolution::Size(1600, 900));
+        assert_eq!(labels, vec!["System (1920×1080)", "1920×1080", "1600×900"]);
+        assert_eq!(values[2], Resolution::Size(1600, 900));
+        assert_eq!(selected, 2);
+    }
+
+    #[test]
+    fn the_resolution_list_is_greyed_only_for_full_screen_without_its_setting() {
+        assert!(resolution_enabled(false, true) && resolution_enabled(false, false) && resolution_enabled(true, true));
+        assert!(!resolution_enabled(true, false));
+    }
+
+    #[test]
+    fn the_tray_tip_says_when_the_game_runs() {
+        assert_eq!(tray_tip(false), "WoW Forever Launcher");
+        assert!(tray_tip(true).contains("the game is running"));
+        assert!(tray_tip(true).len() < 128 && CHECKING.starts_with("Checking"));
+    }
+}
