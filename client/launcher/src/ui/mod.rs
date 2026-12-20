@@ -63,6 +63,8 @@ const SHOW_MESSAGE: PCWSTR = w!("WoWForeverLauncher.Show");
 const WM_APP_INBOX: u32 = WM_APP + 1;
 /// The timer that saves typed text a moment after the last key.
 const TIMER_EDIT: usize = 1;
+/// The timer that retries the tray icon (`logic::tray_retry`).
+const TIMER_TRAY: usize = 2;
 const EDIT_DELAY_MS: u32 = 500;
 /// SystemParametersInfo's SPI_GETNONCLIENTMETRICS.
 const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
@@ -149,6 +151,10 @@ struct App {
     save_error: RefCell<Option<String>>,
     /// The window is being destroyed: its controls read blank from now on, so nothing is saved from them.
     closed: Cell<bool>,
+    /// settings.ini exists but could not be read: the text that says so. Then nothing is saved in this run.
+    read_error: Option<String>,
+    /// Ticks of the tray icon's retry timer so far.
+    tray_tries: Cell<u32>,
 }
 
 /// The exe's icon (resource 1 of launcher.rc); none in a test build.
@@ -202,13 +208,14 @@ fn status_rect(dpi: u32) -> RECT {
 impl App {
     unsafe fn new(hwnd: HWND) -> App {
         let settings_path = Settings::default_path();
+        let (settings, read_error) = Settings::load_reporting(&settings_path);
         App {
             hwnd,
             icon: load_icon(),
             dpi: Cell::new(96),
             body_font: Cell::new(HFONT::default()),
             header_font: Cell::new(HFONT::default()),
-            settings: RefCell::new(Settings::load(&settings_path)),
+            settings: RefCell::new(settings),
             settings_path,
             version: RefCell::new(String::new()),
             view: RefCell::new(StatusView::new(Dot::Grey, "")),
@@ -229,6 +236,8 @@ impl App {
             helper_running: Cell::new(false),
             save_error: RefCell::new(None),
             closed: Cell::new(false),
+            read_error: read_error.map(|e| logic::settings_unreadable(&e.to_string())),
+            tray_tries: Cell::new(0),
         }
     }
 
@@ -241,6 +250,8 @@ impl App {
         controls::limit_text(self.hwnd, ID_LOGIN_PORT, 5);
         controls::limit_text(self.hwnd, ID_REST_PORT, 5);
         self.apply_dpi(GetDpiForWindow(self.hwnd), None);
+        // the tray icon first: a message box below never appears without it (a --tray start shows no window)
+        self.add_tray_icon();
         startup::refresh(); // a moved exe updates the Windows-startup path
         let no_game_dir = self.settings.borrow().game_dir.is_empty();
         if no_game_dir {
@@ -251,7 +262,37 @@ impl App {
         }
         self.fill_controls();
         self.refresh_version();
-        tray::add(self.hwnd, self.icon, logic::tray_tip(false));
+        if let Some(text) = &self.read_error {
+            self.set_view(StatusView::new(Dot::Amber, text.clone()));
+            self.message(text, MB_ICONWARNING);
+        }
+    }
+
+    /// Adds the tray icon; if Windows refuses it, the retry timer tries again (`logic::tray_retry`).
+    fn add_tray_icon(&self) {
+        if !tray::add(self.hwnd, self.icon, logic::tray_tip(self.gate.is_busy())) {
+            self.tray_tries.set(0);
+            unsafe {
+                SetTimer(self.hwnd, TIMER_TRAY, logic::TRAY_RETRY_MS, None);
+            }
+        }
+    }
+
+    /// A tick of the tray icon's retry timer.
+    fn retry_tray(&self) {
+        let tip = logic::tray_tip(self.gate.is_busy());
+        let added = tray::exists(self.hwnd, tip) || tray::add(self.hwnd, self.icon, tip);
+        let tries = self.tray_tries.get() + 1;
+        self.tray_tries.set(tries);
+        let step = logic::tray_retry(added, tries);
+        if step != logic::TrayRetry::Again {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_TRAY);
+            }
+        }
+        if step == logic::TrayRetry::GiveUp {
+            self.reveal(); // never neither an icon nor a window
+        }
     }
 
     /// Fonts, control positions and the window's size for this DPI. `suggested`: the rectangle Windows proposes
@@ -450,6 +491,11 @@ impl App {
     /// A failed save shows on the status line and, once per distinct failure, in a message box: the next status
     /// check overwrites the status line at once.
     fn save(&self) {
+        if let Some(text) = &self.read_error {
+            // settings.ini could not be read: the defaults must never be saved over it
+            self.set_view(StatusView::new(Dot::Amber, text.clone()));
+            return;
+        }
         let result = self.settings.borrow().save(&self.settings_path);
         let error = result.err().map(|e| format!("The settings could not be saved: {e}"));
         let tell = logic::tell_save_error(&mut self.save_error.borrow_mut(), error.as_deref());
@@ -562,7 +608,7 @@ impl App {
             Note::Status { seq, status } => {
                 // a result older than the latest request is dropped; so is any result once Play has begun
                 if self.sequence.is_current(seq) && !self.gate.is_busy() {
-                    self.set_view(logic::view_of_status(&status));
+                    self.set_view(logic::view_of_check(&status, self.read_error.as_deref()));
                 }
             }
             Note::Preflight { result, status } => self.on_preflight(result, status),
@@ -704,6 +750,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_CREATE => app.on_create(),
         WM_COMMAND => app.on_command((wparam.0 & 0xFFFF) as i32, ((wparam.0 >> 16) & 0xFFFF) as u32),
         WM_TIMER if wparam.0 == TIMER_EDIT => app.flush_edits(),
+        WM_TIMER if wparam.0 == TIMER_TRAY => app.retry_tray(),
         WM_PAINT => app.paint(),
         WM_DPICHANGED => {
             let suggested = *(lparam.0 as *const RECT);
@@ -726,7 +773,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
-        other if other == app.taskbar_created => tray::add(hwnd, app.icon, logic::tray_tip(app.gate.is_busy())),
+        other if other == app.taskbar_created => app.add_tray_icon(),
         other if other == app.show_message => app.show(),
         _ => return DefWindowProcW(hwnd, message, wparam, lparam),
     }

@@ -268,6 +268,51 @@ pub fn resolution_enabled(fullscreen: bool, fullscreen_resolution: bool) -> bool
 }
 
 /// The tray icon's tooltip.
+/// The status line and the message box when settings.ini exists but cannot be read. `error`: Windows' text.
+pub fn settings_unreadable(error: &str) -> String {
+    format!(
+        "settings.ini could not be read: {error}. The defaults are shown and nothing is saved until the launcher is \
+         restarted with a readable file."
+    )
+}
+
+/// The status line for a status check's result. While settings.ini could not be read and no server is entered (the
+/// defaults are shown), the warning about the file stays instead of "Enter the server's address.": the window
+/// shows it after the file's message box, and the status check that follows at once must not take it away.
+pub fn view_of_check(status: &Status, read_error: Option<&str>) -> StatusView {
+    match (status, read_error) {
+        (Status::NoServer, Some(text)) => StatusView::new(Dot::Amber, text),
+        _ => view_of_status(status),
+    }
+}
+
+/// How long the tray icon is retried when Windows refuses it (at logon the notification area may not be ready yet):
+/// every 2 s, 60 times. Then the window is shown instead, so that the launcher never runs with neither.
+pub const TRAY_RETRY_MS: u32 = 2000;
+pub const TRAY_TRIES: u32 = 60;
+
+/// One tick of the tray icon's retry timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayRetry {
+    /// The icon is there: stop the timer.
+    Done,
+    /// Not yet: try again on the next tick.
+    Again,
+    /// Still refused after `TRAY_TRIES` tries: stop, and show the window.
+    GiveUp,
+}
+
+/// `added`: the icon is there after this tick's try; `tries`: the ticks so far, this one included.
+pub fn tray_retry(added: bool, tries: u32) -> TrayRetry {
+    if added {
+        TrayRetry::Done
+    } else if tries >= TRAY_TRIES {
+        TrayRetry::GiveUp
+    } else {
+        TrayRetry::Again
+    }
+}
+
 pub fn tray_tip(game_running: bool) -> &'static str {
     if game_running {
         "WoW Forever Launcher: the game is running"
@@ -389,6 +434,45 @@ mod tests {
             view_of_helper(&Outcome::Failed("x".into()), text(), Fix::Ca).fix,
             Fix::Ca
         );
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_said_with_windows_text() {
+        assert_eq!(
+            settings_unreadable("Access is denied. (os error 5)"),
+            "settings.ini could not be read: Access is denied. (os error 5). The defaults are shown and nothing is \
+             saved until the launcher is restarted with a readable file."
+        );
+    }
+
+    #[test]
+    fn the_unreadable_settings_warning_stays_while_no_server_is_entered() {
+        let text = settings_unreadable("Access is denied. (os error 5)");
+        assert_eq!(
+            view_of_check(&Status::NoServer, Some(&text)),
+            StatusView::new(Dot::Amber, text.clone())
+        );
+        assert_eq!(
+            view_of_check(&Status::NoServer, None),
+            view_of_status(&Status::NoServer)
+        );
+        // a server entered: the check's own result, as usual
+        assert_eq!(
+            view_of_check(&Status::Ready, Some(&text)),
+            view_of_status(&Status::Ready)
+        );
+        let hosts = Status::NeedHosts("why".into());
+        assert_eq!(view_of_check(&hosts, Some(&text)), view_of_status(&hosts));
+    }
+
+    #[test]
+    fn the_tray_icon_is_retried_for_two_minutes_then_the_window_shows() {
+        assert_eq!(tray_retry(true, 1), TrayRetry::Done);
+        assert_eq!(tray_retry(false, 1), TrayRetry::Again);
+        assert_eq!(tray_retry(false, TRAY_TRIES - 1), TrayRetry::Again);
+        assert_eq!(tray_retry(false, TRAY_TRIES), TrayRetry::GiveUp);
+        assert_eq!(tray_retry(true, TRAY_TRIES), TrayRetry::Done);
+        assert_eq!(TRAY_RETRY_MS * TRAY_TRIES, 120_000);
     }
 
     #[test]

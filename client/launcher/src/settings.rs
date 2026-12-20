@@ -144,14 +144,21 @@ impl Settings {
         lines.join("\r\n") + "\r\n"
     }
 
-    /// The saved settings, or the defaults when the file is missing or unreadable.
+    /// The saved settings, or the defaults when the file is missing or unreadable (`load_reporting` says which).
     pub fn load(path: &Path) -> Settings {
+        Settings::load_reporting(path).0
+    }
+
+    /// The saved settings and, when the file exists but cannot be read, Windows' error (then the settings are the
+    /// defaults, and the window must not save over the file). A missing file is no error: the defaults, silently.
+    pub fn load_reporting(path: &Path) -> (Settings, Option<io::Error>) {
         match fs::read(path) {
             Ok(bytes) => {
                 let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-                Settings::parse(&String::from_utf8_lossy(text))
+                (Settings::parse(&String::from_utf8_lossy(text)), None)
             }
-            Err(_) => Settings::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Settings::default(), None),
+            Err(e) => (Settings::default(), Some(e)),
         }
     }
 
@@ -301,6 +308,19 @@ mod tests {
     fn load_of_a_missing_file_gives_the_defaults() {
         let dir = TempDir::new();
         assert_eq!(Settings::load(&dir.path().join("settings.ini")), Settings::default());
+    }
+
+    #[test]
+    fn an_unreadable_file_gives_the_defaults_and_says_why_but_a_missing_one_is_no_error() {
+        let dir = TempDir::new();
+        let (settings, error) = Settings::load_reporting(&dir.path().join("settings.ini"));
+        assert_eq!((settings, error.is_none()), (Settings::default(), true));
+        let folder = dir.path().join("taken");
+        std::fs::create_dir(&folder).unwrap(); // a folder at the path cannot be read as a file
+        let (settings, error) = Settings::load_reporting(&folder);
+        assert_eq!(settings, Settings::default());
+        let error = error.expect("an error");
+        assert!(error.raw_os_error().is_some(), "{error}");
     }
 
     #[test]

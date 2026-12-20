@@ -36,16 +36,23 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-/// Adds the icon (also again after Explorer restarted).
-pub fn add(hwnd: HWND, icon: HICON, tip: &str) {
+/// Adds the icon (also again after Explorer restarted). False when Windows refused it (at logon the notification
+/// area may not be ready yet).
+pub fn add(hwnd: HWND, icon: HICON, tip: &str) -> bool {
     let mut d = data(hwnd);
     d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     d.uCallbackMessage = CALLBACK;
     d.hIcon = icon;
     copy_text(&mut d.szTip, tip);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_ADD, &d);
-    }
+    unsafe { Shell_NotifyIconW(NIM_ADD, &d) }.as_bool()
+}
+
+/// True when the icon is there: an add that Windows reported as failed (it timed out) may still have worked.
+pub fn exists(hwnd: HWND, tip: &str) -> bool {
+    let mut d = data(hwnd);
+    d.uFlags = NIF_TIP;
+    copy_text(&mut d.szTip, tip);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) }.as_bool()
 }
 
 pub fn set_tip(hwnd: HWND, tip: &str) {
