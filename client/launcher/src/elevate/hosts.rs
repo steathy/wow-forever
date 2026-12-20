@@ -1,5 +1,6 @@
 //! The hosts fix: point the portal name at this PC. `%SystemRoot%\System32\drivers\etc\hosts` is backed up,
 //! every active line whose only host name is the portal is removed, and one line is appended.
+
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
