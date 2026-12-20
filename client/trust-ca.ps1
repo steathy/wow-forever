@@ -25,10 +25,14 @@ $sha = [System.Security.Cryptography.SHA256]::Create()
 $fingerprint = ConvertTo-Hex $sha.ComputeHash($cert.RawData)
 $want = ($ExpectedSha256 -replace '[:\s]', '').ToUpperInvariant()
 if ($fingerprint -ne $want) { throw "Fingerprint mismatch: the file is $fingerprint, expected $want. Do not trust this certificate." }
-$bc = $cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' }
-if (-not $bc -or -not $bc.CertificateAuthority) { throw "This is not a CA certificate." }
-$nc = $cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.30' }
-if (-not $nc) { throw "The CA has no name-constraints extension." }
+$bc = @($cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' })
+$nc = @($cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.30' })
+# two of a kind: programs may read different ones (Windows' CertFindExtension reads the first)
+if ($bc.Count -gt 1) { throw "The CA has two basicConstraints extensions: programs may read different ones. Do not trust this certificate." }
+if ($nc.Count -gt 1) { throw "The CA has two name-constraints extensions: programs may read different ones. Do not trust this certificate." }
+if ($bc.Count -eq 0 -or -not $bc[0].CertificateAuthority) { throw "This is not a CA certificate." }
+if ($nc.Count -eq 0) { throw "The CA has no name-constraints extension." }
+$nc = $nc[0]
 if (-not $nc.Critical) { throw "The CA's name-constraints extension is not critical." }
 $actual = ConvertTo-Hex $nc.RawData
 if ($actual -ne $ExpectedNameConstraints) {

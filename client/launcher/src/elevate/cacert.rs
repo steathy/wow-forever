@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::core::{s, PCSTR};
+use windows::Win32::Foundation::RtlNtStatusToDosError;
 use windows::Win32::Security::Cryptography::{
     BCryptHash, CertAddEncodedCertificateToStore, CertCloseStore, CertCreateCertificateContext, CertFindExtension,
     CertFreeCertificateContext, CertOpenStore, CryptDecodeObject, BCRYPT_SHA256_ALG_HANDLE,
@@ -16,10 +17,11 @@ use windows::Win32::Security::Cryptography::{
 };
 
 use super::{
-    Outcome, EXIT_CA_FINGERPRINT, EXIT_CA_IMPORT, EXIT_CA_NOT_A_CERTIFICATE, EXIT_CA_NOT_CA, EXIT_CA_NOT_CRITICAL,
-    EXIT_CA_NO_CONSTRAINTS, EXIT_CA_READ, EXIT_CA_WRONG_CONSTRAINTS, EXIT_OK,
+    because, split_code, unexpected, Outcome, EXIT_CA_DUPLICATE, EXIT_CA_FINGERPRINT, EXIT_CA_HASH, EXIT_CA_IMPORT,
+    EXIT_CA_NOT_A_CERTIFICATE, EXIT_CA_NOT_CA, EXIT_CA_NOT_CRITICAL, EXIT_CA_NO_CONSTRAINTS, EXIT_CA_READ,
+    EXIT_CA_WRONG_CONSTRAINTS, EXIT_OK,
 };
-use crate::winutil::wide;
+use crate::winutil::{io_error, wide};
 
 /// DER of NameConstraints { permittedSubtrees [ GeneralSubtree { dNSName "actual.battle.net" } ] }, as
 /// scripts/gen-certs.sh writes it. The CA's extension must be exactly this.
@@ -39,10 +41,20 @@ const ADD_REPLACE_EXISTING: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaError {
-    /// The file could not be read.
-    Read,
+    /// The file could not be read: Windows' error number and text.
+    Read {
+        code: Option<i32>,
+        text: String,
+    },
     /// The file is not a certificate.
     NotACertificate,
+    /// Windows could not compute the SHA-256: its error number (converted from the NTSTATUS) and text.
+    Hash {
+        code: i32,
+        text: String,
+    },
+    /// Two extensions of this kind ("basicConstraints" or "name-constraints"): programs may read different ones.
+    Duplicate(&'static str),
     /// The SHA-256 of the certificate is not the expected one (both as upper-case hex).
     Fingerprint {
         actual: String,
@@ -54,8 +66,28 @@ pub enum CaError {
     NotCritical,
     /// The name-constraints extension is not exactly `NAME_CONSTRAINTS`; this is what it holds.
     WrongConstraints(String),
-    /// Windows refused the import.
-    Import(String),
+    /// Windows refused the import: its error number (when it is a Windows error) and text.
+    Import {
+        code: Option<i32>,
+        text: String,
+    },
+}
+
+impl CaError {
+    fn read(e: &io::Error) -> CaError {
+        CaError::Read {
+            code: e.raw_os_error(),
+            text: e.to_string(),
+        }
+    }
+
+    fn import(e: &windows::core::Error) -> CaError {
+        let e = io_error(e);
+        CaError::Import {
+            code: e.raw_os_error(),
+            text: e.to_string(),
+        }
+    }
 }
 
 /// Upper-case hex without separators.
@@ -109,15 +141,24 @@ pub fn der_of(file: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// SHA-256 by Windows (CNG).
-pub fn sha256(data: &[u8]) -> Option<[u8; 32]> {
+/// SHA-256 by Windows (CNG). The error is Windows' error number: `BCryptHash` returns an NTSTATUS, which is converted
+/// with `RtlNtStatusToDosError` (for example `0xC000000D` → 87).
+pub fn sha256(data: &[u8]) -> Result<[u8; 32], i32> {
     let mut hash = [0u8; 32];
     let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut hash) };
     if status.is_ok() {
-        Some(hash)
+        Ok(hash)
     } else {
-        None
+        Err(unsafe { RtlNtStatusToDosError(status) } as i32)
     }
+}
+
+/// How many of the extensions have this object identifier.
+unsafe fn count_of(extensions: &[CERT_EXTENSION], oid: &str) -> usize {
+    extensions
+        .iter()
+        .filter(|e| !e.pszObjId.is_null() && e.pszObjId.as_bytes() == oid.as_bytes())
+        .count()
 }
 
 /// The checks of trust-ca.ps1, in its order, on the certificate's DER.
@@ -134,7 +175,10 @@ pub fn check(der: &[u8], expected_sha256: &str) -> Result<(), CaError> {
 }
 
 unsafe fn check_context(context: *const CERT_CONTEXT, der: &[u8], expected_sha256: &str) -> Result<(), CaError> {
-    let actual = hex(&sha256(der).ok_or(CaError::NotACertificate)?);
+    let actual = hex(&sha256(der).map_err(|code| CaError::Hash {
+        code,
+        text: io::Error::from_raw_os_error(code).to_string(),
+    })?);
     let expected = normalize_fingerprint(expected_sha256);
     if actual != expected {
         return Err(CaError::Fingerprint { actual, expected });
@@ -145,6 +189,13 @@ unsafe fn check_context(context: *const CERT_CONTEXT, der: &[u8], expected_sha25
     } else {
         std::slice::from_raw_parts(info.rgExtension, info.cExtension as usize)
     };
+    // CertFindExtension returns the first of two: refuse two, so that every program reads the same extension
+    if count_of(extensions, "2.5.29.19") > 1 {
+        return Err(CaError::Duplicate("basicConstraints"));
+    }
+    if count_of(extensions, "2.5.29.30") > 1 {
+        return Err(CaError::Duplicate("name-constraints"));
+    }
     let basic = CertFindExtension(OID_BASIC_CONSTRAINTS, extensions);
     if basic.is_null() || !says_ca(&*basic) {
         return Err(CaError::NotCa);
@@ -192,7 +243,7 @@ unsafe fn says_ca(extension: &CERT_EXTENSION) -> bool {
 
 /// Reads the file once and checks those bytes. Ok: the checked DER, the only bytes that may be imported.
 pub fn check_file(file: &Path, expected_sha256: &str) -> Result<Vec<u8>, CaError> {
-    let bytes = fs::read(file).map_err(|_| CaError::Read)?;
+    let bytes = fs::read(file).map_err(|e| CaError::read(&e))?;
     let der = der_of(&bytes).ok_or(CaError::NotACertificate)?;
     check(&der, expected_sha256)?;
     Ok(der)
@@ -271,10 +322,10 @@ pub fn import(der: &[u8], store: Store) -> Result<(), CaError> {
                 None,
             ),
         };
-        let handle = opened.map_err(|e| CaError::Import(e.message()))?;
+        let handle = opened.map_err(|e| CaError::import(&e))?;
         let added = CertAddEncodedCertificateToStore(handle, X509_ASN_ENCODING, der, ADD_REPLACE_EXISTING, None);
         let _ = CertCloseStore(handle, 0);
-        added.map_err(|e| CaError::Import(e.message()))
+        added.map_err(|e| CaError::import(&e))
     }
 }
 
@@ -293,24 +344,33 @@ fn run_into(file: &Path, sha256: &str, store: Store) -> i32 {
     }
 }
 
+/// The helper's exit code for an error, with Windows' error packed in where there is one (`elevate::exit_code`).
 pub fn exit_code(error: &CaError) -> i32 {
     match error {
-        CaError::Read => EXIT_CA_READ,
+        CaError::Read { code, .. } => super::exit_code(EXIT_CA_READ, *code),
         CaError::NotACertificate => EXIT_CA_NOT_A_CERTIFICATE,
+        CaError::Hash { code, .. } => super::exit_code(EXIT_CA_HASH, Some(*code)),
+        CaError::Duplicate(_) => EXIT_CA_DUPLICATE,
         CaError::Fingerprint { .. } => EXIT_CA_FINGERPRINT,
         CaError::NotCa => EXIT_CA_NOT_CA,
         CaError::NoNameConstraints => EXIT_CA_NO_CONSTRAINTS,
         CaError::NotCritical => EXIT_CA_NOT_CRITICAL,
         CaError::WrongConstraints(_) => EXIT_CA_WRONG_CONSTRAINTS,
-        CaError::Import(_) => EXIT_CA_IMPORT,
+        CaError::Import { code, .. } => super::exit_code(EXIT_CA_IMPORT, *code),
     }
 }
 
 /// The message for a failed check, as trust-ca.ps1 words it.
 pub fn error_text(error: &CaError) -> String {
     match error {
-        CaError::Read => "The certificate file could not be read.".to_string(),
+        CaError::Read { text, .. } => format!("The certificate file could not be read: {text}."),
         CaError::NotACertificate => "The file is not a certificate.".to_string(),
+        CaError::Hash { text, .. } => format!("Windows could not compute the certificate's fingerprint: {text}."),
+        CaError::Duplicate(kind) => {
+            format!(
+                "The CA has two {kind} extensions: programs may read different ones. Do not trust this certificate."
+            )
+        }
         CaError::Fingerprint { actual, expected } => {
             format!("Fingerprint mismatch: the file is {actual}, expected {expected}. Do not trust this certificate.")
         }
@@ -320,25 +380,34 @@ pub fn error_text(error: &CaError) -> String {
         CaError::WrongConstraints(found) => {
             format!("The CA's name constraints are not exactly 'permitted: DNS actual.battle.net' (found {found}).")
         }
-        CaError::Import(e) => format!("Windows did not import the certificate: {e}"),
+        CaError::Import { text, .. } => format!("Windows did not import the certificate: {text}."),
     }
 }
 
 /// What the status line says after the helper. (The window has run the same checks before it asked for
 /// administrator rights, so a check that fails only in the helper means the file changed in between.)
 pub fn message(outcome: &Outcome) -> String {
-    match outcome {
-        Outcome::Exit(EXIT_OK) => "The CA is trusted on this PC, limited to DNS actual.battle.net.".to_string(),
-        Outcome::Cancelled => "Nothing was changed (the administrator prompt was cancelled).".to_string(),
-        Outcome::Exit(EXIT_CA_IMPORT) => "Windows did not import the certificate: nothing was changed.".to_string(),
-        Outcome::Exit(EXIT_CA_READ) => format!(
-            "The certificate file could not be read by the administrator helper (code {EXIT_CA_READ}): nothing was \
+    let code = match outcome {
+        Outcome::Cancelled => return "Nothing was changed (the administrator prompt was cancelled).".to_string(),
+        Outcome::Failed(e) => return format!("The administrator helper could not be started: {e}"),
+        Outcome::Exit(code) => *code,
+    };
+    let (result, error) = split_code(code);
+    let why = because(error);
+    match result {
+        EXIT_OK => "The CA is trusted on this PC, limited to DNS actual.battle.net.".to_string(),
+        EXIT_CA_READ => {
+            format!("The certificate file could not be read by the administrator helper{why}. Nothing was imported.")
+        }
+        EXIT_CA_HASH => format!(
+            "Windows could not compute the certificate's fingerprint in the administrator helper{why}. Nothing was \
              imported."
         ),
-        Outcome::Exit(code) => {
-            format!("The administrator helper refused the certificate (code {code}): nothing was imported.")
+        EXIT_CA_IMPORT => format!("Windows did not import the certificate{why}. Nothing was changed."),
+        EXIT_CA_NOT_A_CERTIFICATE..=EXIT_CA_WRONG_CONSTRAINTS | EXIT_CA_DUPLICATE => {
+            format!("The administrator helper refused the certificate (code {result}): nothing was imported.")
         }
-        Outcome::Failed(e) => format!("The administrator helper could not be started: {e}"),
+        _ => unexpected(code),
     }
 }
 
@@ -367,6 +436,12 @@ mod tests {
     /// basicConstraints critical CA:FALSE, with GOOD's name constraints
     const NOT_CA: &str = "MIIBiTCCAS+gAwIBAgIUU5lHe14h+DYGFLQSBBn/9Z0B1v0wCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVTGF1bmNoZXIgVGVzdCBSb290IENBMCAXDTI2MTIxOTE2MjExOVoYDzIxMjYxMTI1MTYyMTE5WjAgMR4wHAYDVQQDDBVMYXVuY2hlciBUZXN0IFJvb3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASjsWL5+2k8+ZpgI2LAom1CMY0m1h1Q5grPKV4kd4AkIWIiX1wflIhq2qISjv3wmXbyUMSqpSK4aw+JMrI/nnndo0UwQzAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIBBjAjBgNVHR4BAf8EGTAXoBUwE4IRYWN0dWFsLmJhdHRsZS5uZXQwCgYIKoZIzj0EAwIDSAAwRQIhANqqCCD/PW0YWKx5KWKn0wI+RVeMDkCN45m/S2ot5RqrAiBUdvOaKPI3VM1wJMSdAhNMj2ZfZKC23l/oHapwP6GOhw==";
     const NOT_CA_SHA256: &str = "CA3A9BB3AE405C54BBBE563E09CBD90B945D49B16C19BB36D818003E3E0AE882";
+    /// as GOOD, with a second basicConstraints extension (OpenSSL 1.1.1's `req -addext` beside the config's)
+    const DUP_BASIC: &str = "MIIBozCCAUmgAwIBAgIUOQkJ+828yfF6H8MySV2cYoDZPOswCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVTGF1bmNoZXIgVGVzdCBSb290IENBMCAXDTI2MTIyMDIwMjg1NFoYDzIxMjYxMTI2MjAyODU0WjAgMR4wHAYDVQQDDBVMYXVuY2hlciBUZXN0IFJvb3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARJL+KX0SWKEbjpkntPHnefRdmhr9UdOdbAEbl3JSZ5P1ULObi70zF0WWAD/SUY5kV9atNjHW9Iv4zWwYCJdvtro18wXTASBgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBBjAjBgNVHR4BAf8EGTAXoBUwE4IRYWN0dWFsLmJhdHRsZS5uZXQwEgYDVR0TAQH/BAgwBgEB/wIBADAKBggqhkjOPQQDAgNIADBFAiEAyiPMg/eS/4a3QkTl3T7bToyhd90gqbSCr2bCCfdcNJ0CIGKxTbz1SJPVs7mBHA4ykHGZZEOrMBVSb5I5x97R4MVq";
+    const DUP_BASIC_SHA256: &str = "C398AAD79B3DAF6B88BB87C35718DBD00FA2CA1E2A059BE1207B54BF4D67701C";
+    /// as GOOD, with a second, identical name-constraints extension
+    const DUP_NC: &str = "MIIBtTCCAVqgAwIBAgIUUaBLFkSo5dctKPOPVmM8wDLKZf4wCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVTGF1bmNoZXIgVGVzdCBSb290IENBMCAXDTI2MTIyMDIwMjg1NFoYDzIxMjYxMTI2MjAyODU0WjAgMR4wHAYDVQQDDBVMYXVuY2hlciBUZXN0IFJvb3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQwGNu2M852J/Ykm3QIMNKu0gxet3kpi6XeyLu3ZkdRp2IousCzo4TBKNAnyPSPzkQ4pIUlbhVN9oDqPuEbYRSRo3AwbjASBgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBBjAjBgNVHR4BAf8EGTAXoBUwE4IRYWN0dWFsLmJhdHRsZS5uZXQwIwYDVR0eAQH/BBkwF6AVMBOCEWFjdHVhbC5iYXR0bGUubmV0MAoGCCqGSM49BAMCA0kAMEYCIQCA5ac6dTcm9tkQKcpHNmN6/6Ezo9TSc+EBfHwpl5jN7QIhAM5BZug0QJe6D9UUyNhFdZmEih3590n1zLVUKuHbgAYk";
+    const DUP_NC_SHA256: &str = "20DDA64E18401FD7F02327A78A1459C8F7BFF472906D504101B3D885C1339457";
 
     fn der(base64: &str) -> Vec<u8> {
         base64_decode(base64).unwrap()
@@ -474,6 +549,29 @@ mod tests {
     }
 
     #[test]
+    fn a_ca_with_two_extensions_of_a_kind_is_refused() {
+        assert_eq!(
+            check(&der(DUP_BASIC), DUP_BASIC_SHA256),
+            Err(CaError::Duplicate("basicConstraints"))
+        );
+        assert_eq!(
+            check(&der(DUP_NC), DUP_NC_SHA256),
+            Err(CaError::Duplicate("name-constraints"))
+        );
+        let dir = TempDir::new();
+        let file = dir.path().join("dup.crt");
+        fs::write(&file, der(DUP_NC)).unwrap();
+        assert_eq!(run_into(&file, DUP_NC_SHA256, Store::Memory), EXIT_CA_DUPLICATE);
+    }
+
+    #[test]
+    fn an_ntstatus_becomes_the_windows_error_it_stands_for() {
+        use windows::Win32::Foundation::NTSTATUS;
+        // STATUS_INVALID_PARAMETER -> ERROR_INVALID_PARAMETER: small enough to be packed into an exit code
+        assert_eq!(unsafe { RtlNtStatusToDosError(NTSTATUS(0xC000_000Du32 as i32)) }, 87);
+    }
+
+    #[test]
     fn a_certificate_that_is_not_a_ca_is_refused() {
         assert_eq!(check(&der(NOT_CA), NOT_CA_SHA256), Err(CaError::NotCa));
     }
@@ -494,10 +592,13 @@ mod tests {
         let file = dir.path().join("forever_root_ca.crt");
         fs::write(&file, pem(GOOD, "\n")).unwrap();
         assert_eq!(check_file(&file, GOOD_SHA256), Ok(der(GOOD)));
-        assert_eq!(
-            check_file(&dir.path().join("missing.crt"), GOOD_SHA256),
-            Err(CaError::Read)
-        );
+        match check_file(&dir.path().join("missing.crt"), GOOD_SHA256) {
+            Err(CaError::Read { code, text }) => {
+                assert_eq!(code, Some(2)); // ERROR_FILE_NOT_FOUND
+                assert!(text.ends_with("(os error 2)"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
         fs::write(&file, b"-----BEGIN CERTIFICATE-----\n***\n-----END CERTIFICATE-----\n").unwrap();
         assert_eq!(check_file(&file, GOOD_SHA256), Err(CaError::NotACertificate));
     }
@@ -508,7 +609,7 @@ mod tests {
         assert_eq!(import(&der(GOOD), Store::Memory), Ok(()));
         assert!(matches!(
             import(b"this is not a certificate", Store::Memory),
-            Err(CaError::Import(_))
+            Err(CaError::Import { .. })
         ));
     }
 
@@ -526,8 +627,8 @@ mod tests {
         fs::write(&extra, der(EXTRA)).unwrap();
         assert_eq!(run_into(&extra, EXTRA_SHA256, Store::Memory), EXIT_CA_WRONG_CONSTRAINTS);
         assert_eq!(
-            run_into(&dir.path().join("missing.crt"), GOOD_SHA256, Store::Memory),
-            EXIT_CA_READ
+            split_code(run_into(&dir.path().join("missing.crt"), GOOD_SHA256, Store::Memory)),
+            (EXIT_CA_READ, Some(2)) // the file is not there: Windows' error travels with the code
         );
     }
 
@@ -547,8 +648,29 @@ mod tests {
             expected: "BB".into(),
         };
         let cases = [
-            (CaError::Read, EXIT_CA_READ, "could not be read"),
+            (
+                CaError::Read {
+                    code: Some(5),
+                    text: "denied (os error 5)".into(),
+                },
+                EXIT_CA_READ + 5 * 256,
+                "The certificate file could not be read: denied (os error 5).",
+            ),
             (CaError::NotACertificate, EXIT_CA_NOT_A_CERTIFICATE, "not a certificate"),
+            (
+                CaError::Hash {
+                    code: 87,
+                    text: "bad (os error 87)".into(),
+                },
+                EXIT_CA_HASH + 87 * 256,
+                "Windows could not compute the certificate's fingerprint: bad (os error 87).",
+            ),
+            (
+                CaError::Duplicate("name-constraints"),
+                EXIT_CA_DUPLICATE,
+                "The CA has two name-constraints extensions: programs may read different ones. Do not trust this \
+                 certificate.",
+            ),
             (
                 mismatch,
                 EXIT_CA_FINGERPRINT,
@@ -570,7 +692,14 @@ mod tests {
                 EXIT_CA_WRONG_CONSTRAINTS,
                 "The CA's name constraints are not exactly 'permitted: DNS actual.battle.net' (found 30).",
             ),
-            (CaError::Import("denied".into()), EXIT_CA_IMPORT, "denied"),
+            (
+                CaError::Import {
+                    code: None,
+                    text: "refused".into(),
+                },
+                EXIT_CA_IMPORT,
+                "Windows did not import the certificate: refused.",
+            ),
         ];
         for (error, code, text) in cases {
             assert_eq!(exit_code(&error), code, "{error:?}");
@@ -623,11 +752,36 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_the_helper_cannot_read_is_said_so() {
-        let text = message(&Outcome::Exit(EXIT_CA_READ));
-        assert!(
-            text.contains("could not be read by the administrator helper") && text.contains("code 20"),
-            "{text}"
+    fn the_helpers_failures_carry_windows_text() {
+        let os = |n: i32| io::Error::from_raw_os_error(n).to_string();
+        let say = |code: i32| message(&Outcome::Exit(code));
+        assert_eq!(
+            say(super::super::exit_code(EXIT_CA_READ, Some(5))),
+            format!(
+                "The certificate file could not be read by the administrator helper: {}. Nothing was imported.",
+                os(5)
+            )
         );
+        assert_eq!(
+            say(super::super::exit_code(EXIT_CA_HASH, Some(87))),
+            format!(
+                "Windows could not compute the certificate's fingerprint in the administrator helper: {}. Nothing was \
+                 imported.",
+                os(87)
+            )
+        );
+        assert_eq!(
+            say(super::super::exit_code(EXIT_CA_IMPORT, Some(5))),
+            format!(
+                "Windows did not import the certificate: {}. Nothing was changed.",
+                os(5)
+            )
+        );
+        assert_eq!(
+            say(EXIT_CA_IMPORT),
+            "Windows did not import the certificate. Nothing was changed."
+        );
+        assert!(say(EXIT_CA_DUPLICATE).contains("refused the certificate (code 29)"));
+        assert_eq!(say(99), "The administrator helper ended with code 0x00000063.");
     }
 }

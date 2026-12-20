@@ -34,6 +34,10 @@ pub const EXIT_CA_NO_CONSTRAINTS: i32 = 24;
 pub const EXIT_CA_NOT_CRITICAL: i32 = 25;
 pub const EXIT_CA_WRONG_CONSTRAINTS: i32 = 26;
 pub const EXIT_CA_IMPORT: i32 = 27;
+/// Windows could not compute the certificate's SHA-256.
+pub const EXIT_CA_HASH: i32 = 28;
+/// The CA has two basic-constraints or two name-constraints extensions.
+pub const EXIT_CA_DUPLICATE: i32 = 29;
 
 /// What the exe was started for.
 #[derive(Debug, PartialEq, Eq)]
@@ -233,6 +237,8 @@ mod tests {
             EXIT_CA_NOT_CRITICAL,
             EXIT_CA_WRONG_CONSTRAINTS,
             EXIT_CA_IMPORT,
+            EXIT_CA_HASH,
+            EXIT_CA_DUPLICATE,
         ];
         let mut sorted = codes.to_vec();
         sorted.sort_unstable();
