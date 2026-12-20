@@ -2,6 +2,7 @@
 //! window with saved settings, a tray icon and Windows startup.
 use std::ffi::OsString;
 
+pub mod check;
 pub mod detect;
 pub mod display;
 pub mod keys;
