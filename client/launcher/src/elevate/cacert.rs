@@ -2,8 +2,10 @@
 //! bytes that were checked.
 
 use std::ffi::c_void;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::core::{s, PCSTR};
 use windows::Win32::Security::Cryptography::{
@@ -196,6 +198,46 @@ pub fn check_file(file: &Path, expected_sha256: &str) -> Result<Vec<u8>, CaError
     Ok(der)
 }
 
+/// The checked certificate, copied for the elevated helper into a file of its own: the helper does not see the
+/// user's mapped network drives (nor the window's working folder), so it gets this local, absolute path instead of
+/// the picked one. The helper checks that file again, so a copy swapped in between is only ever refused. The file
+/// is removed when this is dropped.
+pub struct HelperCopy {
+    path: PathBuf,
+}
+
+/// Numbers the copies of this run; with the process id, each copy gets a name of its own.
+static COPIES: AtomicU32 = AtomicU32::new(0);
+
+impl HelperCopy {
+    /// Writes `der` to a new file in `folder` (the user's %TEMP%). A file that is there already is never reused.
+    pub fn write_in(folder: &Path, der: &[u8]) -> io::Result<HelperCopy> {
+        loop {
+            let n = COPIES.fetch_add(1, Ordering::Relaxed);
+            let path = folder.join(format!("wow-forever-ca-{}-{n}.crt", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let copy = HelperCopy { path }; // removes the file again if the write fails
+                    file.write_all(der)?;
+                    return Ok(copy);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for HelperCopy {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 /// Where `import` adds the certificate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Store {
@@ -289,6 +331,10 @@ pub fn message(outcome: &Outcome) -> String {
         Outcome::Exit(EXIT_OK) => "The CA is trusted on this PC, limited to DNS actual.battle.net.".to_string(),
         Outcome::Cancelled => "Nothing was changed (the administrator prompt was cancelled).".to_string(),
         Outcome::Exit(EXIT_CA_IMPORT) => "Windows did not import the certificate: nothing was changed.".to_string(),
+        Outcome::Exit(EXIT_CA_READ) => format!(
+            "The certificate file could not be read by the administrator helper (code {EXIT_CA_READ}): nothing was \
+             imported."
+        ),
         Outcome::Exit(code) => {
             format!("The administrator helper refused the certificate (code {code}): nothing was imported.")
         }
@@ -539,5 +585,49 @@ mod tests {
         assert!(message(&Outcome::Exit(EXIT_CA_IMPORT)).contains("did not import"));
         assert!(message(&Outcome::Exit(EXIT_CA_FINGERPRINT)).contains("code 22"));
         assert!(message(&Outcome::Failed("no".into())).contains("could not be started: no"));
+    }
+
+    #[test]
+    fn the_helper_gets_a_local_copy_of_exactly_the_checked_bytes() {
+        // the picked file may be on a mapped network drive, which the elevated helper does not see
+        let picked = TempDir::new();
+        let file = picked.path().join("forever_root_ca.crt");
+        fs::write(&file, pem(GOOD, "\r\n")).unwrap();
+        let checked = check_file(&file, GOOD_SHA256).unwrap();
+
+        let temp = TempDir::new(); // stands in for %TEMP%
+        let copy = HelperCopy::write_in(temp.path(), &checked).unwrap();
+        assert!(copy.path().is_absolute() && copy.path().parent() == Some(temp.path()));
+        assert_eq!(fs::read(copy.path()).unwrap(), checked);
+        // the helper reads the copy and checks it again: it passes, and with another fingerprint it is refused
+        assert_eq!(run_into(copy.path(), GOOD_SHA256, Store::Memory), EXIT_OK);
+        assert_eq!(run_into(copy.path(), EXTRA_SHA256, Store::Memory), EXIT_CA_FINGERPRINT);
+    }
+
+    #[test]
+    fn every_copy_has_its_own_name_and_is_removed_when_dropped() {
+        let temp = TempDir::new();
+        let copies: Vec<HelperCopy> = (0..5)
+            .map(|_| HelperCopy::write_in(temp.path(), b"der bytes").unwrap())
+            .collect();
+        let mut paths: Vec<PathBuf> = copies.iter().map(|copy| copy.path().to_path_buf()).collect();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), 5);
+        assert!(paths.iter().all(|path| path.is_file()));
+        drop(copies);
+        assert!(paths.iter().all(|path| !path.exists()));
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+        // a folder that cannot take the copy: an error, and nothing is left behind
+        assert!(HelperCopy::write_in(&temp.path().join("missing"), b"der bytes").is_err());
+    }
+
+    #[test]
+    fn a_file_that_the_helper_cannot_read_is_said_so() {
+        let text = message(&Outcome::Exit(EXIT_CA_READ));
+        assert!(
+            text.contains("could not be read by the administrator helper") && text.contains("code 20"),
+            "{text}"
+        );
     }
 }

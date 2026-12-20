@@ -621,11 +621,15 @@ impl App {
         }
     }
 
-    /// The close button (X): hide to the tray or exit, by the rule in `logic::on_close`.
+    /// The close button (X): hide to the tray or exit, by the rule in `logic::on_close`. "The game runs" means that a
+    /// session exists. While Play's checks run (the gate is busy, no session yet) nothing would keep running behind a
+    /// hidden window, so the tray checkbox decides. If the window goes, the checks' worker later posts its result to
+    /// a destroyed window (the inbox is its own, shared): nobody handles it, so no session starts after the exit.
     fn on_close(&self) {
         self.flush_edits();
         let tray_on_close = self.settings.borrow().tray_on_close;
-        match logic::on_close(self.gate.is_busy(), tray_on_close, self.notice_shown.get()) {
+        let game_running = self.session.borrow().is_some();
+        match logic::on_close(game_running, tray_on_close, self.notice_shown.get()) {
             CloseAction::Exit => self.exit(),
             CloseAction::Hide {
                 notice,

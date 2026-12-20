@@ -35,23 +35,24 @@ impl App {
     pub(super) fn fix(&self) {
         let fix = self.view.borrow().fix; // copied out: no borrow may live across what follows
         match fix {
-            Fix::Hosts => self.run_helper(HelperTask::Hosts, "--hosts-add".to_string()),
+            Fix::Hosts => self.run_helper(HelperTask::Hosts, "--hosts-add".to_string(), None),
             Fix::Ca => unsafe { open_trust_dialog(self) },
             Fix::None => {}
         }
     }
 
     /// Runs this exe as administrator with one task (one UAC prompt), on a worker thread. The result arrives as
-    /// a note.
-    fn run_helper(&self, task: HelperTask, parameters: String) {
+    /// a note. `copy`: the file the helper reads, removed as soon as the helper is done.
+    fn run_helper(&self, task: HelperTask, parameters: String, copy: Option<cacert::HelperCopy>) {
         if self.helper_running.replace(true) {
-            return; // one prompt at a time
+            return; // one prompt at a time (and the copy, unused, is removed here)
         }
         controls::enable(self.hwnd, ID_FIX, false);
         let inbox = self.inbox.clone();
         let owner = self.hwnd.0 as isize;
         thread::spawn(move || {
             let outcome = elevate::run_elevated(owner, &parameters);
+            drop(copy); // the helper has exited or never started: the file goes, whatever the outcome
             inbox.post(Note::Elevated { task, outcome });
         });
     }
@@ -199,21 +200,33 @@ unsafe fn close_trust_dialog(app: &App, dialog: HWND) {
 }
 
 /// "Trust…": the checks of trust-ca.ps1 first here, without administrator rights; only a certificate that
-/// passes goes to the elevated helper, which checks the file again and imports the bytes it checked.
+/// passes goes to the elevated helper, which checks the file again and imports the bytes it checked. The helper gets
+/// a copy of the checked bytes in %TEMP%, not the picked file: it does not see the user's mapped network drives.
 unsafe fn trust(app: &App, dialog: HWND) {
     let file = controls::text(dialog, ID_FILE).trim().trim_matches('"').to_string();
     let fingerprint = cacert::normalize_fingerprint(&controls::text(dialog, ID_FINGERPRINT));
-    if let Err(error) = cacert::check_file(Path::new(&file), &fingerprint) {
-        let text = wide(&cacert::error_text(&error));
-        MessageBoxW(dialog, PCWSTR(text.as_ptr()), DIALOG_TITLE, MB_ICONWARNING);
-        return;
-    }
+    let copy = cacert::check_file(Path::new(&file), &fingerprint)
+        .map_err(|error| cacert::error_text(&error))
+        .and_then(|der| {
+            cacert::HelperCopy::write_in(&std::env::temp_dir(), &der)
+                .map_err(|e| format!("The certificate could not be copied for the administrator helper: {e}"))
+        });
+    let copy = match copy {
+        Ok(copy) => copy,
+        Err(text) => {
+            let text = wide(&text);
+            MessageBoxW(dialog, PCWSTR(text.as_ptr()), DIALOG_TITLE, MB_ICONWARNING);
+            return;
+        }
+    };
     close_trust_dialog(app, dialog);
     // the fingerprint passed the check: it is 64 hex characters and needs no quoting
-    app.run_helper(
-        HelperTask::Ca,
-        format!("--trust-ca {} {}", elevate::quote_arg(&file), fingerprint),
+    let parameters = format!(
+        "--trust-ca {} {}",
+        elevate::quote_arg(&copy.path().display().to_string()),
+        fingerprint
     );
+    app.run_helper(HelperTask::Ca, parameters, Some(copy));
 }
 
 unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

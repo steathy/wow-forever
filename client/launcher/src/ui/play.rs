@@ -37,8 +37,9 @@ impl App {
         *self.pending.borrow_mut() = Some(req.clone());
         let inbox = self.inbox.clone();
         thread::spawn(move || {
-            // the hard checks and the Attach/launch decision: nothing is written, no port is opened
-            let result = session::preflight(&req, &RealSystem);
+            // the hard checks and the Attach/launch decision: nothing is written, no port is opened. Only a Wow.exe
+            // of the chosen folder counts as the game.
+            let result = session::preflight(&req, &RealSystem::new(&req.game_dir));
             // the TLS checks are advisory and run only when the hard checks passed
             let status = if result.is_ok() {
                 Some(check::run(&req.server, req.login_port, req.rest_port))
@@ -81,7 +82,7 @@ impl App {
         // bind both relay ports, then (launch only) write the WTF and start the game, then the key watcher
         let inbox = self.inbox.clone();
         let on_event = Box::new(move |event: Event| inbox.post(Note::Session(event)));
-        match session::start(&req, &decision, &RealSystem, on_event) {
+        match session::start(&req, &decision, &RealSystem::new(&req.game_dir), on_event) {
             Ok(session) => {
                 let text = logic::running_text(session.pid());
                 *self.session.borrow_mut() = Some(session);

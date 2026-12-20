@@ -24,13 +24,39 @@ const PAUSE_MS: u32 = 500;
 /// What a session needs from the PC. The tests replace it: fixed name resolution, a stand-in for the game.
 pub trait System {
     fn resolve_ipv4(&self, name: &str) -> Vec<Ipv4Addr>;
-    /// Every running Wow.exe.
+    /// The running copies of the game (on the real PC: of the chosen folder's Wow.exe).
     fn games(&self) -> Vec<GameProcess>;
     /// Starts `Wow.exe -config ForeverLauncher.wtf` in the game folder; the process id.
     fn launch(&self, game_dir: &Path) -> Result<u32, String>;
 }
 
-pub struct RealSystem;
+/// The PC itself, for the game of one folder. Only a Wow.exe started from that folder counts as the game: a retail
+/// client (or another copy) that runs beside it is never offered for Attach, never gets the server key, and does not
+/// stop a launch.
+pub struct RealSystem {
+    /// The folder that holds the chosen Wow.exe; `None` when the chosen folder holds none (then no game counts).
+    game_dir: Option<PathBuf>,
+}
+
+impl RealSystem {
+    /// For the request's game folder: the folder itself or its `_forever_` folder, whichever holds Wow.exe.
+    pub fn new(game_dir: &Path) -> RealSystem {
+        RealSystem {
+            game_dir: detect::resolve_game_dir(game_dir),
+        }
+    }
+
+    /// Of these running Wow.exe, the ones started from the chosen folder.
+    fn chosen(&self, running: Vec<GameProcess>) -> Vec<GameProcess> {
+        let Some(game_dir) = &self.game_dir else {
+            return Vec::new();
+        };
+        running
+            .into_iter()
+            .filter(|game| detect::is_game_exe(&game.path, game_dir))
+            .collect()
+    }
+}
 
 impl System for RealSystem {
     fn resolve_ipv4(&self, name: &str) -> Vec<Ipv4Addr> {
@@ -38,7 +64,7 @@ impl System for RealSystem {
     }
 
     fn games(&self) -> Vec<GameProcess> {
-        keys::find_games()
+        self.chosen(keys::find_games())
     }
 
     fn launch(&self, game_dir: &Path) -> Result<u32, String> {
@@ -105,7 +131,7 @@ pub enum StartError {
     Check(String),
     /// The portal does not resolve to 127.0.0.1: the hosts fix is offered.
     Portal(String),
-    /// More than one Wow.exe runs.
+    /// More than one copy of the game runs.
     SeveralGames(usize),
     /// This relay port on 127.0.0.1 is taken.
     PortBusy(u16),
@@ -160,9 +186,10 @@ pub const STARTED_MEANWHILE: &str = "Wow.exe was started in the meantime: press 
 /// `start` refuses to attach: the game exited while Play's questions were open.
 pub const GAME_GONE: &str = "The game is no longer running: press Play again.";
 
-/// Spec section 5, steps 3 to 5: bind both relay ports, then (launch only) write the WTF and start the game,
-/// open the process, start the watcher. Every failure releases the relay before it returns. `on_event` is
-/// called on the watcher's thread.
+/// Spec section 5, steps 3 to 5: look at the running games again (Play's questions may have stayed open since
+/// `preflight`), then bind both relay ports, then (launch only) write the WTF and start the game, open the process,
+/// start the watcher. Every failure releases the relay before it returns. `on_event` is called on the watcher's
+/// thread.
 pub fn start(
     req: &PlayRequest,
     decision: &Decision,
@@ -329,11 +356,23 @@ impl Watcher {
             self.next_scan = Some(now + SCAN_EVERY);
             let found = self.scanner.find(memory);
             if found.len() == 1 {
-                if keys::write(memory, found[0], self.group, &self.key) {
-                    self.table = Some(found[0]);
-                    emit(Event::KeyWritten);
-                } else {
-                    self.write_failed(emit);
+                // The scan read that table a while ago (a scan of the whole game takes time): look at it once more
+                // right before the first write, so that the key never goes where the game no longer keeps a table.
+                match keys::state(memory, found[0], self.group, &self.key) {
+                    TableState::Original => {
+                        if keys::write(memory, found[0], self.group, &self.key) {
+                            self.table = Some(found[0]);
+                            emit(Event::KeyWritten);
+                        } else {
+                            self.write_failed(emit);
+                        }
+                    }
+                    TableState::Patched => {
+                        // it holds the server key already (an earlier session wrote it): guard it, write nothing
+                        self.table = Some(found[0]);
+                        emit(Event::KeyWritten);
+                    }
+                    TableState::Invalid => self.next_scan = None, // moved or gone: the next round scans again
                 }
             } else if found.len() > 1 && !self.several_said {
                 self.several_said = true;
@@ -436,6 +475,7 @@ impl PlayGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::Region;
     use crate::testutil::{fill_table, hex, test_key, two_free_ports, FakeMemory, StandIn, TempDir};
     use std::cell::RefCell;
     use std::fs;
@@ -474,6 +514,83 @@ mod tests {
     }
 
     const KEY_AT: usize = 7 * 40 + 4; // record 8's key, from the start of a table
+
+    /// Memory in which the game changes something the moment a scan has walked past the last region: between the
+    /// scan and the first write.
+    struct ChangesAfterScan<'a> {
+        memory: &'a FakeMemory,
+        change: RefCell<Option<Box<dyn FnOnce(&FakeMemory) + 'a>>>,
+    }
+
+    impl<'a> ChangesAfterScan<'a> {
+        fn new(memory: &'a FakeMemory, change: impl FnOnce(&FakeMemory) + 'a) -> ChangesAfterScan<'a> {
+            ChangesAfterScan {
+                memory,
+                change: RefCell::new(Some(Box::new(change))),
+            }
+        }
+    }
+
+    impl Memory for ChangesAfterScan<'_> {
+        fn region(&self, address: u64) -> Option<Region> {
+            let region = self.memory.region(address);
+            if region.is_none() {
+                if let Some(change) = self.change.borrow_mut().take() {
+                    change(self.memory);
+                }
+            }
+            region
+        }
+
+        fn read(&self, address: u64, buf: &mut [u8]) -> Option<usize> {
+            self.memory.read(address, buf)
+        }
+
+        fn write(&self, address: u64, data: &[u8]) -> bool {
+            self.memory.write(address, data)
+        }
+    }
+
+    impl Rounds {
+        /// As `step`, in any memory, without a relay connection.
+        fn step_in(&mut self, ms: u64, memory: &dyn Memory) -> (u32, Vec<Event>) {
+            let events = &self.events;
+            let now = self.start + Duration::from_millis(ms);
+            let pause = self.watcher.step(now, memory, 0, "", &|e| events.borrow_mut().push(e));
+            (pause, self.events.borrow_mut().drain(..).collect())
+        }
+    }
+
+    #[test]
+    fn a_table_that_moves_between_the_scan_and_the_first_write_gets_nothing_there() {
+        let memory = FakeMemory::new(8192);
+        memory.put_table(1000);
+        let moving = ChangesAfterScan::new(&memory, |memory| {
+            memory.clear(1000, 480); // the game freed the table the scan found
+            memory.put_table(2000); // and built it again elsewhere
+        });
+        let mut rounds = Rounds::new();
+        assert_eq!(rounds.step_in(0, &moving), (500, vec![])); // not written, not remembered
+        assert!(memory.bytes(1000, 480).iter().all(|&b| b == 0)); // not one byte went into the freed table
+        assert_eq!(rounds.step_in(500, &moving), (500, vec![Event::KeyWritten])); // scanned again, not after 3 s
+        assert_eq!(memory.bytes(2000 + KEY_AT, 32), test_key());
+    }
+
+    #[test]
+    fn a_table_that_already_holds_the_server_key_is_guarded_without_a_write() {
+        // an earlier session (or another launcher) wrote the key: it is not written again
+        let memory = FakeMemory::new(8192);
+        memory.put_table(1000);
+        assert!(memory.write(memory.base() + (1000 + KEY_AT) as u64, &test_key()));
+        memory.set_writable(false); // a write now would fail, and be said
+        let mut rounds = Rounds::new();
+        assert_eq!(rounds.step(0, &memory, 0, ""), (500, vec![Event::KeyWritten]));
+        assert_eq!(rounds.step(500, &memory, 0, ""), (500, vec![])); // remembered and guarded
+        memory.set_writable(true);
+        memory.put_table(1000); // the game puts its own key back
+        assert_eq!(rounds.step(1000, &memory, 0, ""), (500, vec![Event::KeyRewritten]));
+        assert_eq!(memory.bytes(1000 + KEY_AT, 32), test_key());
+    }
 
     #[test]
     fn one_table_gets_the_key_and_is_then_guarded() {
@@ -1076,6 +1193,36 @@ mod tests {
         thread::sleep(Duration::from_millis(700)); // one more round of the watcher
         assert!(system.wait_for_keys(vec![original_key(), original_key()])); // nothing was written
         session.stop();
+    }
+
+    #[test]
+    fn only_the_wow_exe_of_the_chosen_folder_counts_as_the_game() {
+        // the real system lists every running Wow.exe: a retail game beside the chosen client is not the game
+        let temp = TempDir::new();
+        let wow = temp.path().join("World of Warcraft");
+        for flavor in ["_retail_", "_forever_"] {
+            fs::create_dir_all(wow.join(flavor)).unwrap();
+            fs::write(wow.join(flavor).join("Wow.exe"), b"stand-in").unwrap();
+        }
+        let game = |pid, path: PathBuf| GameProcess {
+            pid,
+            path: path.display().to_string(),
+        };
+        let running = vec![
+            game(11, wow.join("_retail_").join("Wow.exe")),
+            game(12, wow.join("_forever_").join("Wow.exe")),
+            GameProcess {
+                pid: 13,
+                path: String::new(), // its path could not be read
+            },
+        ];
+        let forever = vec![running[1].clone()];
+        // the World of Warcraft folder resolves to its _forever_ folder, as Play's request does
+        assert_eq!(RealSystem::new(&wow).chosen(running.clone()), forever);
+        assert_eq!(RealSystem::new(&wow.join("_forever_")).chosen(running.clone()), forever);
+        // no folder chosen, or one without Wow.exe: no running game is the game
+        assert_eq!(RealSystem::new(Path::new("")).chosen(running.clone()), vec![]);
+        assert_eq!(RealSystem::new(&temp.path().join("missing")).chosen(running), vec![]);
     }
 
     #[test]

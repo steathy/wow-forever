@@ -41,11 +41,56 @@ pub fn common_folders(drives: &[char]) -> Vec<PathBuf> {
     folders
 }
 
-/// The registry's folder first (itself or its `_forever_` folder), then the first common folder with Wow.exe.
+/// The registry's folder first (see `forever_of_install_path`), then the first common folder with Wow.exe.
 pub fn find_in(registry: Option<&Path>, common: &[PathBuf]) -> Option<PathBuf> {
     registry
-        .and_then(resolve_game_dir)
+        .and_then(forever_of_install_path)
         .or_else(|| common.iter().find(|d| is_game_dir(d)).cloned())
+}
+
+/// The `_forever_` client of the registry's `InstallPath`: `<InstallPath>\_forever_`, then `<InstallPath>\..\_forever_`
+/// (the registry may name a flavor folder such as `...\World of Warcraft\_retail_\`), then `<InstallPath>` itself
+/// only when it is named `_forever_`. Never another folder with a Wow.exe: Detect must not store the retail client.
+fn forever_of_install_path(install: &Path) -> Option<PathBuf> {
+    if install.as_os_str().is_empty() {
+        return None;
+    }
+    let mut candidates = vec![install.join("_forever_")];
+    if let Some(parent) = install.parent() {
+        candidates.push(parent.join("_forever_"));
+    }
+    let named_forever = install
+        .file_name()
+        .map_or(false, |name| name.to_string_lossy().eq_ignore_ascii_case("_forever_"));
+    if named_forever {
+        candidates.push(install.to_path_buf());
+    }
+    candidates.into_iter().find(|d| is_game_dir(d))
+}
+
+/// True when a running exe (`image_path`, as Windows reports a process's exe) is the Wow.exe of `game_dir`. Case, a
+/// separator at the end and the `\\?\` form do not matter; when both paths exist, their canonical forms are compared
+/// (long names, links resolved). An empty path (it could not be read) is never the game.
+pub fn is_game_exe(image_path: &str, game_dir: &Path) -> bool {
+    if image_path.is_empty() || game_dir.as_os_str().is_empty() {
+        return false;
+    }
+    let (running, ours) = (Path::new(image_path), game_dir.join("Wow.exe"));
+    match (std::fs::canonicalize(running), std::fs::canonicalize(&ours)) {
+        (Ok(running), Ok(ours)) => plain_path(&running) == plain_path(&ours),
+        _ => plain_path(running) == plain_path(&ours),
+    }
+}
+
+/// A path as text to compare: `\\?\` dropped (`\\?\UNC\` becomes `\\`), backslashes only, no separator at the end,
+/// lower case.
+fn plain_path(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', r"\");
+    let text = match text.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
+    };
+    text.trim_end_matches('\\').to_lowercase()
 }
 
 /// The game folder on this PC, if it can be found.
@@ -250,6 +295,87 @@ mod tests {
         assert_eq!(find_in(Some(missing.as_path()), &commons), Some(common.clone()));
         assert_eq!(find_in(None, &commons), Some(common));
         assert_eq!(find_in(None, &[missing]), None);
+    }
+
+    /// `<temp>\World of Warcraft\<flavor>\Wow.exe` for each flavor; returns the World of Warcraft folder.
+    fn flavors(temp: &TempDir, names: &[&str]) -> PathBuf {
+        let wow = temp.path().join("World of Warcraft");
+        for name in names {
+            fs::create_dir_all(wow.join(name)).unwrap();
+            fs::write(wow.join(name).join("Wow.exe"), b"not a real exe").unwrap();
+        }
+        wow
+    }
+
+    #[test]
+    fn a_retail_install_path_leads_to_its_sibling_forever_folder() {
+        let temp = TempDir::new();
+        let wow = flavors(&temp, &["_retail_", "_forever_"]);
+        let retail = wow.join("_retail_");
+        assert_eq!(find_in(Some(retail.as_path()), &[]), Some(wow.join("_forever_")));
+        // as the registry writes it, with a separator at the end
+        let with_separator = PathBuf::from(format!(r"{}\", retail.display()));
+        assert_eq!(
+            find_in(Some(with_separator.as_path()), &[]),
+            Some(wow.join("_forever_"))
+        );
+    }
+
+    #[test]
+    fn a_retail_install_path_without_a_forever_folder_is_never_the_game() {
+        let (a, b) = (TempDir::new(), TempDir::new());
+        let retail = flavors(&a, &["_retail_"]).join("_retail_");
+        let common = wow_folder(&b).join("_forever_");
+        assert_eq!(find_in(Some(retail.as_path()), &[common.clone()]), Some(common)); // the common folders decide
+        assert_eq!(find_in(Some(retail.as_path()), &[]), None);
+        let wow = retail.parent().unwrap(); // nor the World of Warcraft folder when it holds a Wow.exe itself
+        fs::write(wow.join("Wow.exe"), b"not a real exe").unwrap();
+        assert_eq!(find_in(Some(wow), &[]), None);
+    }
+
+    #[test]
+    fn an_install_path_that_is_the_forever_folder_counts() {
+        let temp = TempDir::new();
+        let forever = flavors(&temp, &["_retail_", "_forever_"]).join("_forever_");
+        assert_eq!(find_in(Some(forever.as_path()), &[]), Some(forever));
+    }
+
+    #[test]
+    fn a_running_exe_is_the_game_only_when_it_is_the_wow_exe_of_the_chosen_folder() {
+        let temp = TempDir::new();
+        let wow = flavors(&temp, &["_retail_", "_forever_"]);
+        let forever = wow.join("_forever_");
+        let exe = forever.join("Wow.exe").display().to_string();
+        assert!(is_game_exe(&exe, &forever));
+        // other case, a separator at the end of the folder, forward slashes
+        assert!(is_game_exe(&exe.to_uppercase(), &forever));
+        assert!(is_game_exe(&exe, &PathBuf::from(format!(r"{}\", forever.display()))));
+        assert!(is_game_exe(&exe.replace('\\', "/"), &forever));
+        // canonical forms: `\\?\` and long names (the temp folder may be given with a short 8.3 name)
+        let canonical = fs::canonicalize(forever.join("Wow.exe")).unwrap();
+        assert!(is_game_exe(&canonical.display().to_string(), &forever));
+        assert!(is_game_exe(&exe, &fs::canonicalize(&forever).unwrap()));
+        // another client, a path that could not be read, no folder
+        let retail = wow.join("_retail_").join("Wow.exe").display().to_string();
+        assert!(!is_game_exe(&retail, &forever));
+        assert!(!is_game_exe("", &forever));
+        assert!(!is_game_exe(&exe, Path::new("")));
+    }
+
+    #[test]
+    fn paths_that_do_not_resolve_are_compared_as_written() {
+        let temp = TempDir::new();
+        let forever = temp.path().join("World of Warcraft").join("_forever_"); // never created
+        let exe = forever.join("Wow.exe").display().to_string();
+        assert!(is_game_exe(&format!(r"\\?\{}", exe.to_uppercase()), &forever));
+        assert!(is_game_exe(&exe, &PathBuf::from(format!(r"{}\", forever.display()))));
+        assert!(!is_game_exe(&format!("{exe}.old"), &forever));
+        assert!(!is_game_exe(&exe.replace("_forever_", "_retail_"), &forever));
+        // a share in the long form and in the usual one (as text only: nothing is looked up)
+        assert_eq!(
+            plain_path(Path::new(r"\\?\UNC\server\Games\Wow.exe")),
+            plain_path(Path::new(r"\\SERVER\games\Wow.exe\"))
+        );
     }
 
     #[test]

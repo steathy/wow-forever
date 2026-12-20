@@ -1,5 +1,6 @@
-//! Test support: temporary folders, spare ports, hex text. Later tasks add the fake memory and the stand-in
-//! process. Compiled for tests only.
+//! Test support: temporary folders, spare ports, hex text, fake key tables and the test key, a process memory
+//! without a process (`FakeMemory`), and a second process that holds fake key tables (`StandIn`). Compiled for
+//! tests only.
 use std::cell::{Cell, RefCell};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};

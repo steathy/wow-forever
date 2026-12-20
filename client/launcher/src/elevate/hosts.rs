@@ -1,11 +1,14 @@
-//! The hosts fix: point the portal name at this PC. `%SystemRoot%\System32\drivers\etc\hosts` is backed up,
-//! every active line whose only host name is the portal is removed, and one line is appended.
+//! The hosts fix: point the portal name at this PC. `<System32>\drivers\etc\hosts` is backed up, every active
+//! line whose only host name is the portal is removed, and one line is appended.
 
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
 use super::{Outcome, EXIT_HOSTS_BACKUP, EXIT_HOSTS_READ, EXIT_HOSTS_WRITE, EXIT_OK};
+use crate::winutil::from_wide;
 use crate::PORTAL;
 
 /// The comment that marks the launcher's line.
@@ -57,10 +60,21 @@ pub fn edit(input: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `%SystemRoot%\System32\drivers\etc\hosts`
+/// `<System32>\drivers\etc\hosts`, with the System32 folder that Windows reports. Not from `%SystemRoot%`: the
+/// elevated helper inherits the user's environment variables, which the user can set (`HKCU\Environment`), and they
+/// must not choose the file that an administrator writes.
 pub fn hosts_path() -> PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    PathBuf::from(root).join(r"System32\drivers\etc\hosts")
+    system_directory().join(r"drivers\etc\hosts")
+}
+
+/// The System32 folder, from `GetSystemDirectoryW` (it never fails in practice; the fallback is fixed too).
+fn system_directory() -> PathBuf {
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 || len >= buf.len() {
+        return PathBuf::from(r"C:\Windows\System32");
+    }
+    PathBuf::from(from_wide(&buf[..len]))
 }
 
 /// Backs the file up to `hosts.wowforever.bak` beside it, rewrites it, and (when asked) empties the DNS cache.
@@ -215,6 +229,24 @@ mod tests {
 
         permissions.set_readonly(false); // so that the temp folder can be removed
         fs::set_permissions(&hosts, permissions).unwrap();
+    }
+
+    #[test]
+    fn the_hosts_file_is_found_through_windows_not_the_environment() {
+        // the helper runs elevated with the user's environment variables: %SystemRoot% may point anywhere
+        let mut buf = [0u16; 1024];
+        let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+        assert!(len > 0 && len < buf.len());
+        let system = PathBuf::from(String::from_utf16(&buf[..len]).unwrap());
+        let path = hosts_path();
+        assert!(
+            path.starts_with(&system),
+            "{} is not under {}",
+            path.display(),
+            system.display()
+        );
+        assert!(path.ends_with(r"drivers\etc\hosts"), "{}", path.display());
+        assert_eq!(path, system.join("drivers").join("etc").join("hosts"));
     }
 
     #[test]
