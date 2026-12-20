@@ -368,6 +368,7 @@ mod tests {
         let code = apply_with(&hosts, false, &refuse);
         assert_eq!(split_code(code), (EXIT_HOSTS_WRITE, Some(1176)));
         assert_eq!(fs::read(&hosts).unwrap(), ORIGINAL);
+        assert_eq!(fs::read(dir.path().join(BACKUP)).unwrap(), ORIGINAL);
         assert!(!dir.path().join(TEMP).exists());
     }
 
@@ -395,8 +396,9 @@ mod tests {
         let lock: Rc<RefCell<Option<fs::File>>> = Rc::new(RefCell::new(None));
         let held = lock.clone(); // `Replace` takes a closure that borrows nothing
         let move_away_and_hold = move |hosts: &Path, _: &Path, backup: &Path| {
-            fs::rename(hosts, backup).unwrap(); // error 1177: the original is left under the backup name
-                                                // held open without sharing (as antivirus might): the copy back fails
+            // error 1177: the original is left under the backup name
+            fs::rename(hosts, backup).unwrap();
+            // held open without sharing (as antivirus might): the copy back fails
             *held.borrow_mut() = Some(fs::OpenOptions::new().read(true).share_mode(0).open(backup).unwrap());
             Err(io::Error::from_raw_os_error(1177))
         };

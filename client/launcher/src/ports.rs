@@ -2,10 +2,13 @@
 //! line's check both report through this module: every port is checked, the owner is named when Windows names it,
 //! and a reservation is reported only when netsh shows the excluded range (a denied bind alone proves none).
 
-use std::io;
+use std::io::{self, Read};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -22,6 +25,14 @@ pub const WSAEACCES: i32 = 10013;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// The process id Windows itself (the System process) has.
 const SYSTEM_PID: u32 = 4;
+/// How long netsh may take: it can run on the window's thread (a port taken between Play's check and its bind),
+/// and a status check waits for it.
+const NETSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Held while this process binds the relay's ports, for a probe or for the relay: two binds of one port at once (a
+/// status check still running beside a newer one, or Play's own check) would make the second fail, and the launcher
+/// would blame itself. Only the binds are under it; `classify` (which may wait for netsh) runs after.
+pub(crate) static LOCAL_BINDS: Mutex<()> = Mutex::new(());
 
 /// The program that listens on a port.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,13 +127,17 @@ pub fn probe(ports: &[u16]) -> Vec<Problem> {
 }
 
 pub fn probe_with(ports: &[u16], lookup: &dyn Lookup) -> Vec<Problem> {
-    ports
-        .iter()
-        .filter_map(|&port| match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
-            Ok(_) => None, // dropped at once: the port is free again
-            Err(e) => Some(classify(port, &e, lookup)),
-        })
-        .collect()
+    let failed: Vec<(u16, io::Error)> = {
+        let _binds = LOCAL_BINDS.lock().unwrap_or_else(PoisonError::into_inner);
+        ports
+            .iter()
+            .filter_map(|&port| match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                Ok(_) => None, // dropped at once: the port is free again
+                Err(e) => Some((port, e)),
+            })
+            .collect()
+    };
+    failed.iter().map(|(port, e)| classify(*port, e, lookup)).collect()
 }
 
 /// The program listening on the port, from Windows' TCP tables (`pick_listener` says which row counts). A socket
@@ -217,17 +232,55 @@ fn rows_v6(buf: &[u32]) -> &[MIB_TCP6ROW_OWNER_PID] {
 }
 
 /// The excluded range that contains the port, from `netsh int ipv4 show excludedportrange protocol=tcp` (run
-/// hidden, from System32). `None` when netsh cannot be run or lists no such range.
+/// hidden, from System32). `None` when netsh cannot be run, has not answered after 5 s (`NETSH_TIMEOUT`), or lists
+/// no such range.
 pub fn excluded_of(port: u16) -> Option<Excluded> {
     let netsh = crate::winutil::system_directory().join("netsh.exe");
-    let output = Command::new(netsh)
-        .args(["int", "ipv4", "show", "excludedportrange", "protocol=tcp"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    parse_excluded(&String::from_utf8_lossy(&output.stdout))
-        .into_iter()
+    let output = output_within(
+        Command::new(netsh)
+            .args(["int", "ipv4", "show", "excludedportrange", "protocol=tcp"])
+            .creation_flags(CREATE_NO_WINDOW),
+        NETSH_TIMEOUT,
+    )?;
+    containing(&parse_excluded(&String::from_utf8_lossy(&output)), port)
+}
+
+/// The range that contains the port; both of its ends belong to it.
+fn containing(ranges: &[Excluded], port: u16) -> Option<Excluded> {
+    ranges
+        .iter()
+        .copied()
         .find(|range| range.start <= port && port <= range.end)
+}
+
+/// What the command writes to its standard output (its input and errors go nowhere), or `None` when it cannot be
+/// started or its output has not ended within `limit`: then it is stopped.
+fn output_within(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (sender, receiver) = mpsc::channel();
+    // the reading thread ends when the output does: at the command's end, or when it is stopped
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        let _ = sender.send(bytes);
+    });
+    match receiver.recv_timeout(limit) {
+        Ok(bytes) => {
+            let _ = child.wait();
+            Some(bytes)
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
 }
 
 /// The ranges of netsh's table. Only its numbers are read (the headings are in the language of Windows): a data line
@@ -287,14 +340,16 @@ fn who(owner: &Owner) -> String {
     }
 }
 
-/// What the status line and Play say about the problems: one sentence per kind, ports with the same owner (or the
-/// same range) grouped, sentences in the order of their first port. The texts end with "then press Play": they
-/// serve the status line before any Play and Play's start error alike.
+/// What the status line and Play say about the problems: one sentence for the programs that listen (ports with the
+/// same owner grouped), one for Windows, one for this launcher, one per excluded range, and one per port for the
+/// rest; the sentences in the order of their first port. The programs' sentence ends with "then press Play": it
+/// serves the status line before any Play and Play's start error alike.
 pub fn message(problems: &[Problem]) -> String {
     let me = std::process::id();
     let mut sentences: Vec<(u16, String)> = Vec::new();
 
-    // programs that listen: one sentence, owners in the order of their first port
+    // programs that listen: one sentence, owners in the order the problems name them (port order, when the problems
+    // are in port order)
     let mut owners: Vec<(&Owner, Vec<u16>)> = Vec::new();
     let mut system: Vec<u16> = Vec::new();
     let mut mine: Vec<u16> = Vec::new();
@@ -681,6 +736,47 @@ mod tests {
     }
 
     #[test]
+    fn the_range_that_contains_the_port_is_found_with_both_ends_included() {
+        let low = Excluded {
+            start: 1000,
+            end: 1099,
+            administered: true,
+        };
+        let ranges = [low, DYNAMIC];
+        for outside in [999, 1100, 1119, 8029, 8130] {
+            assert_eq!(containing(&ranges, outside), None, "{outside}");
+        }
+        assert_eq!(containing(&ranges, 8030), Some(DYNAMIC)); // the first port
+        assert_eq!(containing(&ranges, 8129), Some(DYNAMIC)); // the last port
+        assert_eq!(containing(&ranges, 1000), Some(low));
+        assert_eq!(containing(&ranges, 1099), Some(low));
+        assert_eq!(containing(&ranges, 1050), Some(low)); // the right one of two
+        assert_eq!(containing(&ranges, 8081), Some(DYNAMIC));
+        assert_eq!(containing(&[], 8081), None);
+    }
+
+    #[test]
+    fn a_quick_command_gives_its_output() {
+        let cmd = crate::winutil::system_directory().join("cmd.exe");
+        let output = output_within(Command::new(cmd).args(["/c", "echo", "1119", "8081"]), NETSH_TIMEOUT);
+        let text = String::from_utf8_lossy(output.as_deref().expect("cmd.exe ran"));
+        assert!(text.contains("1119 8081"), "{text}");
+    }
+
+    #[test]
+    fn a_command_that_outlasts_the_limit_is_stopped_and_gives_nothing() {
+        // ping waits a second between its 30 echoes: about 29 s, unless it is stopped
+        let ping = crate::winutil::system_directory().join("PING.EXE");
+        let began = std::time::Instant::now();
+        let output = output_within(
+            Command::new(ping).args(["-n", "30", "127.0.0.1"]),
+            Duration::from_millis(200),
+        );
+        assert_eq!(output, None);
+        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+    }
+
+    #[test]
     fn the_exact_loopback_listener_is_named_before_a_wildcard_one() {
         let (any, loopback) = (Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST);
         // the wildcard row comes first, as Windows may list it: the loopback listener is the one that blocks
@@ -757,6 +853,7 @@ mod tests {
                 owner: owner_of(port).expect("listed in the TCP tables")
             }]
         );
+        assert_eq!(owner_of(port).map(|o| o.pid), Some(std::process::id())); // the owner is this test, not any row
         unsafe { closesocket(listener) };
 
         let (bound, port) = exclusive_dual_stack(false);
@@ -768,5 +865,28 @@ mod tests {
             other => panic!("{other:?}"),
         }
         unsafe { closesocket(bound) };
+    }
+
+    #[test]
+    fn two_probes_of_the_same_port_at_once_never_see_each_others_bind() {
+        // a status check that still runs beside a newer one, or beside Play's own check
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port(); // free again at once
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let probes: Vec<_> = (0..2)
+            .map(|_| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    (0..200).flat_map(|_| probe(&[port])).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for probes in probes {
+            assert_eq!(probes.join().unwrap(), vec![]);
+        }
     }
 }

@@ -3,7 +3,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -65,16 +65,24 @@ impl Relay {
     /// refuses as a target (it would forward to its own listener).
     pub(crate) fn start_with(routes: &[Route], allow_loopback: bool) -> Result<Relay, RelayError> {
         let mut listeners = Vec::new();
-        let mut problems = Vec::new();
-        for route in routes {
-            let bound = TcpListener::bind((Ipv4Addr::LOCALHOST, route.local_port))
-                .and_then(|listener| listener.set_nonblocking(true).map(|()| listener));
-            match bound {
-                Ok(listener) => listeners.push(listener),
-                Err(e) => problems.push(ports::classify(route.local_port, &e, &ports::RealLookup)),
+        let mut failed = Vec::new();
+        {
+            // one bind of these ports at a time in this process (`ports::LOCAL_BINDS`); classified after it
+            let _binds = ports::LOCAL_BINDS.lock().unwrap_or_else(PoisonError::into_inner);
+            for route in routes {
+                let bound = TcpListener::bind((Ipv4Addr::LOCALHOST, route.local_port))
+                    .and_then(|listener| listener.set_nonblocking(true).map(|()| listener));
+                match bound {
+                    Ok(listener) => listeners.push(listener),
+                    Err(e) => failed.push((route.local_port, e)),
+                }
             }
         }
-        if !problems.is_empty() {
+        if !failed.is_empty() {
+            let problems = failed
+                .iter()
+                .map(|(port, e)| ports::classify(*port, e, &ports::RealLookup))
+                .collect();
             return Err(RelayError::Ports(problems)); // dropping `listeners` frees the ports that were bound
         }
         let shared = Arc::new(Shared {

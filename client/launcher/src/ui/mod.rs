@@ -39,11 +39,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
     IsDialogMessageW, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, CW_USEDEFAULT, GA_ROOT, GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND, IDYES, IMAGE_ICON,
-    LR_DEFAULTSIZE, LR_SHARED, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_YESNO, MESSAGEBOX_RESULT,
-    MESSAGEBOX_STYLE, MSG, NONCLIENTMETRICSW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONUP,
-    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    ShowWindow, TranslateMessage, CW_USEDEFAULT, GA_ROOT, GWLP_USERDATA, HICON, HTCLIENT, IDC_ARROW, IDC_HAND, IDYES,
+    IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_YESNO,
+    MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG, NONCLIENTMETRICSW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
     WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
 };
 
@@ -286,7 +286,8 @@ impl App {
         controls::limit_text(self.hwnd, ID_REST_PORT, 5);
         self.create_tooltip();
         self.apply_dpi(GetDpiForWindow(self.hwnd), None);
-        // the tray icon first: a message box below never appears without it (a --tray start shows no window)
+        // the tray icon first, so that a message box below comes with it (a --tray start shows no window); if Windows
+        // refuses the icon now, the box still appears, and the retry adds the icon later
         self.add_tray_icon();
         startup::refresh(); // a moved exe updates the Windows-startup path
         let no_game_dir = self.settings.borrow().game_dir.is_empty();
@@ -327,7 +328,7 @@ impl App {
             }
         }
         if step == logic::TrayRetry::GiveUp {
-            self.reveal(); // never neither an icon nor a window
+            self.show(); // never neither an icon nor a window, and the window opens with a status check
         }
     }
 
@@ -651,12 +652,15 @@ impl App {
         self.commit_edits();
     }
 
-    /// A failed save shows on the status line and, once per distinct failure, in a message box: the next status
-    /// check overwrites the status line at once.
+    /// A failed save (or, with an unreadable settings.ini, the warning about it) shows on the status line, except
+    /// during a session, whose line it is; a failed save also shows in a message box, once per distinct failure. The
+    /// next status check overwrites the status line at once.
     fn save(&self) {
         if let Some(text) = &self.read_error {
             // settings.ini could not be read: the defaults must never be saved over it
-            self.set_view(StatusView::new(Dot::Amber, text.clone()));
+            if !self.gate.is_busy() {
+                self.set_view(StatusView::new(Dot::Amber, text.clone()));
+            }
             return;
         }
         let result = self.settings.borrow().save(&self.settings_path);
@@ -664,7 +668,9 @@ impl App {
         let tell = logic::tell_save_error(&mut self.save_error.borrow_mut(), error.as_deref());
         // both borrows ended with their statements: the message box runs its own message loop (rule 2 of Task 13)
         if let Some(text) = error {
-            self.set_view(StatusView::new(Dot::Amber, text.clone()));
+            if !self.gate.is_busy() {
+                self.set_view(StatusView::new(Dot::Amber, text.clone()));
+            }
             if tell {
                 self.message(&text, MB_ICONWARNING);
             }
@@ -919,7 +925,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_COMMAND => app.on_command((wparam.0 & 0xFFFF) as i32, ((wparam.0 >> 16) & 0xFFFF) as u32),
         WM_TIMER if wparam.0 == TIMER_EDIT => app.flush_edits(),
         WM_TIMER if wparam.0 == TIMER_TRAY => app.retry_tray(),
-        WM_SETCURSOR if app.set_status_cursor() => return LRESULT(1),
+        // over the client area only: while a message box or the Trust CA dialog is open, the disabled window gets
+        // HTERROR, and Windows' own handling beeps and flashes the open window
+        WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT && app.set_status_cursor() => return LRESULT(1),
         WM_LBUTTONUP => app.click(
             (lparam.0 & 0xFFFF) as i16 as i32,
             ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
@@ -1069,6 +1077,13 @@ mod tests {
                 "A&".repeat(36)
             );
             assert!(!text_fits(hdc, &named, rect));
+            // two lines high, so the height check passes it: only the width check can refuse it
+            let wide = format!("Port 1119 on 127.0.0.1 is in use by {}B.exe", "A&".repeat(36));
+            let mut units: Vec<u16> = wide.encode_utf16().collect();
+            let mut measured = rect;
+            DrawTextW(hdc, &mut units, &mut measured, STATUS_FORMAT | DT_CALCRECT);
+            assert!(measured.bottom <= rect.bottom, "{measured:?}"); // a font that makes it three lines fails here
+            assert!(!text_fits(hdc, &wide, rect));
             let (shown, cut) = logic::fit_status(&named, &|candidate: &str| text_fits(hdc, candidate, rect));
             assert!(cut && shown.ends_with(logic::DETAILS), "{shown}");
             assert!(text_fits(hdc, &shown, rect), "{shown}");

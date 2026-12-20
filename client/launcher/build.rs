@@ -9,8 +9,8 @@ fn main() {
     embed_resource::compile("launcher.rc", embed_resource::NONE)
         .manifest_required()
         .unwrap();
-    // The exe imports DLLs that are not KnownDLLs (version, dnsapi, crypt32, secur32, bcrypt): Windows would load a
-    // copy beside the exe first, also in the elevated helper. 0x800 is LOAD_LIBRARY_SEARCH_SYSTEM32 for the static
-    // imports. Bins only: the test program is not changed.
+    // The exe imports DLLs that are not KnownDLLs (version, dnsapi, crypt32, secur32, bcrypt, iphlpapi): Windows
+    // would load a copy beside the exe first, also in the elevated helper. 0x800 is LOAD_LIBRARY_SEARCH_SYSTEM32 for
+    // the static imports. Bins only: the test program is not changed.
     println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
 }

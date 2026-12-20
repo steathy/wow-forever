@@ -427,7 +427,8 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(began.elapsed() < std::time::Duration::from_secs(4)); // no TLS probe ran (it would wait 5 s)
-                                                                      // the portal comes first
+
+        // the portal comes first
         let elsewhere = |_: &str| vec![Ipv4Addr::new(198, 51, 100, 10)];
         assert!(matches!(
             run_with("198.51.100.10", 1119, 8081, &local, &elsewhere),

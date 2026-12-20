@@ -24,7 +24,9 @@ pub const EXIT_HOSTS_WRITE: i32 = 12;
 pub const EXIT_HOSTS_NO_FLUSH: i32 = 13;
 /// The hosts file has the read-only attribute: nothing was changed.
 pub const EXIT_HOSTS_READ_ONLY: i32 = 14;
-/// The replace failed and the hosts file is missing afterwards; copying the backup back failed too.
+/// The replace failed and the hosts file is missing afterwards; copying the backup back failed too. Also returned at
+/// the start, before anything is written, when the hosts file is missing and its backup is there (the backup may be
+/// the only copy of the original).
 pub const EXIT_HOSTS_LOST: i32 = 15;
 pub const EXIT_CA_READ: i32 = 20;
 pub const EXIT_CA_NOT_A_CERTIFICATE: i32 = 21;

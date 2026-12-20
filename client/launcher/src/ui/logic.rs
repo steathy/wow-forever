@@ -67,10 +67,11 @@ pub const CHECKING: &str = "Checking…";
 /// What a status text that does not fit in its two lines ends with.
 pub const DETAILS: &str = "… (click for details)";
 
-/// What the status line paints, and whether the text was cut: the whole text when it fits; otherwise the longest
-/// start of it, cut at a space (or inside a word that is longer than the box), followed by `DETAILS`. `fits` measures
-/// a candidate exactly as it would be painted. A longer start never fits where a shorter one does not, so the cut is
-/// found by halving.
+/// What the status line paints, and whether the text was cut: the whole text when it fits; otherwise a start of it,
+/// cut at a space (or inside a word that is longer than the box), followed by `DETAILS`. `fits` measures a candidate
+/// exactly as it would be painted. The cut is found by halving, as if a longer start never fitted where a shorter one
+/// does not; word wrap does not promise that (`DETAILS` is glued to the last word), so the start may not be the
+/// longest that fits, but only a candidate that was measured as fitting is ever returned.
 pub fn fit_status(text: &str, fits: &dyn Fn(&str) -> bool) -> (String, bool) {
     if text.is_empty() || fits(text) {
         return (text.to_string(), false);
@@ -335,7 +336,6 @@ pub fn resolution_enabled(fullscreen: bool, fullscreen_resolution: bool) -> bool
     !fullscreen || fullscreen_resolution
 }
 
-/// The tray icon's tooltip.
 /// The status line and the message box when settings.ini exists but cannot be read. `error`: Windows' text.
 pub fn settings_unreadable(error: &str) -> String {
     format!(
@@ -381,6 +381,7 @@ pub fn tray_retry(added: bool, tries: u32) -> TrayRetry {
     }
 }
 
+/// The tray icon's tooltip.
 pub fn tray_tip(game_running: bool) -> &'static str {
     if game_running {
         "WoW Forever Launcher: the game is running"
