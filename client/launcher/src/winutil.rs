@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_MORE_DATA;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY, RRF_RT_REG_SZ};
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 /// UTF-16 with a terminating zero, for `PCWSTR` parameters. Keep the vector alive while the pointer is used.
 pub fn wide(s: &str) -> Vec<u16> {
@@ -24,6 +25,17 @@ pub fn wide_os(s: &OsStr) -> Vec<u16> {
 pub fn from_wide(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
+}
+
+/// The System32 folder, from `GetSystemDirectoryW` (it never fails in practice; the fallback is fixed too). Not from
+/// `%SystemRoot%`: the elevated helper inherits the user's environment variables, which the user can set.
+pub fn system_directory() -> PathBuf {
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 || len >= buf.len() {
+        return PathBuf::from(r"C:\Windows\System32");
+    }
+    PathBuf::from(from_wide(&buf[..len]))
 }
 
 /// Writes `bytes` to `<path>.tmp` beside `path`, then renames it over `path`, so that `path` is never left half

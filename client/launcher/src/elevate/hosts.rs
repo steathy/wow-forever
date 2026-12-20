@@ -5,10 +5,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-
 use super::{Outcome, EXIT_HOSTS_BACKUP, EXIT_HOSTS_READ, EXIT_HOSTS_WRITE, EXIT_OK};
-use crate::winutil::from_wide;
+use crate::winutil::system_directory;
 use crate::PORTAL;
 
 /// The comment that marks the launcher's line.
@@ -65,16 +63,6 @@ pub fn edit(input: &[u8]) -> Vec<u8> {
 /// must not choose the file that an administrator writes.
 pub fn hosts_path() -> PathBuf {
     system_directory().join(r"drivers\etc\hosts")
-}
-
-/// The System32 folder, from `GetSystemDirectoryW` (it never fails in practice; the fallback is fixed too).
-fn system_directory() -> PathBuf {
-    let mut buf = [0u16; 1024];
-    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
-    if len == 0 || len >= buf.len() {
-        return PathBuf::from(r"C:\Windows\System32");
-    }
-    PathBuf::from(from_wide(&buf[..len]))
 }
 
 /// Backs the file up to `hosts.wowforever.bak` beside it, rewrites it, and (when asked) empties the DNS cache.
@@ -234,6 +222,7 @@ mod tests {
     #[test]
     fn the_hosts_file_is_found_through_windows_not_the_environment() {
         // the helper runs elevated with the user's environment variables: %SystemRoot% may point anywhere
+        use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
         let mut buf = [0u16; 1024];
         let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
         assert!(len > 0 && len < buf.len());

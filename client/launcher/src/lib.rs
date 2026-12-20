@@ -7,6 +7,7 @@ pub mod detect;
 pub mod display;
 pub mod elevate;
 pub mod keys;
+pub mod ports;
 pub mod relay;
 pub mod session;
 pub mod settings;

@@ -272,6 +272,18 @@ pub fn find_games() -> Vec<GameProcess> {
 
 /// Every running process whose exe has this name (case does not matter).
 pub fn processes_named(exe: &str) -> Vec<GameProcess> {
+    process_names()
+        .into_iter()
+        .filter(|(_, name)| name.eq_ignore_ascii_case(exe))
+        .map(|(pid, _)| GameProcess {
+            pid,
+            path: image_path(pid),
+        })
+        .collect()
+}
+
+/// Every running process: its id and its exe's file name, from one snapshot.
+pub fn process_names() -> Vec<(u32, String)> {
     let mut found = Vec::new();
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -283,12 +295,7 @@ pub fn processes_named(exe: &str) -> Vec<GameProcess> {
         };
         let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
         while more {
-            if from_wide(&entry.szExeFile).eq_ignore_ascii_case(exe) {
-                found.push(GameProcess {
-                    pid: entry.th32ProcessID,
-                    path: image_path(entry.th32ProcessID),
-                });
-            }
+            found.push((entry.th32ProcessID, from_wide(&entry.szExeFile)));
             more = Process32NextW(snapshot, &mut entry).is_ok();
         }
         let _ = CloseHandle(snapshot);
