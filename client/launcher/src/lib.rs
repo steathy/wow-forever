@@ -2,6 +2,7 @@
 //! window with saved settings, a tray icon and Windows startup.
 use std::ffi::OsString;
 
+pub mod settings;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub mod winutil;
