@@ -96,6 +96,39 @@ Fallback: Karrz's launcher. From the latest release of
 portal at 127.0.0.1 (it runs the same kind of relay and writes the key the same way). Do not run it and `play.ps1` at
 the same time: both listen on 127.0.0.1:1119 and 8081.
 
+### A launcher with a window (optional, build it yourself)
+
+`client/launcher/` holds a small Windows program that does what `play.ps1` does, the login relay and the server key,
+behind a window. It remembers the game folder, the server and the display mode, checks the setup (portal name, server
+certificate) and offers to fix it, can stay in the tray and start with Windows. Playing needs no administrator
+rights; only its two fixes (the hosts line, trusting your CA) ask for them, once each.
+
+There are no ready-made binaries: build it from this repository.
+
+1. Install the Visual Studio Build Tools with "Desktop development with C++", and Rust with
+   [rustup](https://rustup.rs) (the default MSVC toolchain).
+2. `powershell -ExecutionPolicy Bypass -File client\launcher\build.ps1` builds
+   `client\launcher\target\x86_64-pc-windows-msvc\release\WoWForeverLauncher.exe` and prints its size. For Windows on
+   ARM, add the Visual Studio component "MSVC ARM64 build tools" and run `rustup target add aarch64-pc-windows-msvc`;
+   the script then also builds `target\aarch64-pc-windows-msvc\release\WoWForeverLauncher.exe`.
+3. Copy the exe wherever you like and start it. **Detect** finds the game, or **Browse…** to the folder that holds
+   `Wow.exe`. Enter your `SERVER_ADDRESS` as **Server**; the ports stay 1119 and 8081 unless you changed them.
+4. The status line shows the first thing that is missing, with a button that fixes it. **Fix hosts…** adds
+   `127.0.0.1 trinity.actual.battle.net` to the hosts file (a backup goes to `hosts.wowforever.bak` beside it).
+   **Trust CA…** imports `forever_root_ca.crt` after the same checks as `client\trust-ca.ps1`: it asks for the file
+   and for the SHA-256 fingerprint that `gen-certs.sh` printed.
+5. **Play** starts the game and keeps the relay and the key running until the game closes. If the first login fails
+   (WOW51900319: the key arrived too late), log in again without closing the game. If the game is already running,
+   Play offers to attach to it instead.
+
+Settings are saved in `%APPDATA%\WoWForeverLauncher\settings.ini`. A server with another key or region group than
+the stock ones takes two more lines there: `public_key=<64 hex characters>` and `region_group=<1-12>`. Like
+`play.ps1`, the launcher writes `WTF\ForeverLauncher.wtf` and never changes your `Config.wtf`.
+
+The exe is not signed, and it writes the key into the running game's memory: antivirus software may warn about it,
+as it may about Karrz's launcher. `play.ps1` and Karrz's launcher stay as alternatives. Run only one of the three at
+a time: each listens on 127.0.0.1:1119 and 8081.
+
 ## Updating
 
 `FOREVER_TAG=latest` follows new ForeverCore releases. When a new image is out (GitHub Releases of this repository),
