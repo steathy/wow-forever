@@ -1,5 +1,6 @@
 //! The two administrator tasks. The window re-runs this exe through UAC with exactly one task; the elevated
 //! helper checks its input again, does the task, and exits with a code that the window turns into the status line.
+pub mod cacert;
 pub mod hosts;
 
 use std::ffi::{c_void, OsString};
