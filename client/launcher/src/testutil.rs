@@ -185,20 +185,21 @@ impl Memory for FakeMemory {
         Some(n)
     }
 
-    fn write(&self, address: u64, bytes: &[u8]) -> bool {
+    /// Refuses as Windows does: access denied (5) when not writable, a partial copy (299) outside the regions.
+    fn write(&self, address: u64, bytes: &[u8]) -> std::io::Result<()> {
         if !self.writable.get() {
-            return false;
+            return Err(std::io::Error::from_raw_os_error(5));
         }
         let Some((base, data, _)) = self.holding(address) else {
-            return false;
+            return Err(std::io::Error::from_raw_os_error(299));
         };
         let mut data = data.borrow_mut();
         let start = (address - base) as usize;
         if start + bytes.len() > data.len() {
-            return false;
+            return Err(std::io::Error::from_raw_os_error(299));
         }
         data[start..start + bytes.len()].copy_from_slice(bytes);
-        true
+        Ok(())
     }
 }
 

@@ -140,8 +140,8 @@ pub enum StartError {
     Wtf(String),
     /// Wow.exe could not be started.
     Launch(String),
-    /// The game process could not be opened.
-    Open,
+    /// The game process could not be opened: Windows' error number and text.
+    Open { code: Option<i32>, text: String },
 }
 
 impl StartError {
@@ -152,9 +152,15 @@ impl StartError {
             StartError::Ports(problems) => ports::message(problems),
             StartError::Wtf(e) => format!(r"Could not write WTF\ForeverLauncher.wtf: {e}"),
             StartError::Launch(e) => format!("Could not start Wow.exe: {e}"),
-            StartError::Open => "Could not open the game process: run the launcher as the same Windows user as the \
-                                 game (not as administrator). The game keeps running."
-                .to_string(),
+            StartError::Open { code, text } => {
+                let hint = if *code == Some(5) {
+                    " The game probably runs as administrator: start the game and the launcher the same way. The game \
+                     keeps running."
+                } else {
+                    ""
+                };
+                format!("Could not open the game process: {text}.{hint}")
+            }
         }
     }
 }
@@ -246,9 +252,15 @@ pub fn start(
             }
         }
     };
-    let Some(game) = ProcessMemory::open(pid) else {
-        relay.stop();
-        return Err(StartError::Open);
+    let game = match ProcessMemory::open(pid) {
+        Ok(game) => game,
+        Err(e) => {
+            relay.stop();
+            return Err(StartError::Open {
+                code: e.raw_os_error(),
+                text: e.to_string(),
+            });
+        }
     };
     let stop = Arc::new(AtomicBool::new(false));
     let (key, group, stop_flag) = (req.key, req.group, stop.clone());
@@ -271,8 +283,8 @@ pub enum Event {
     KeyWritten,
     /// The game had put its own key back; the server key was written again.
     KeyRewritten,
-    /// The key could not be written into the game.
-    WriteFailed,
+    /// The key could not be written into the game: Windows' error number (if any) and the reason's text.
+    WriteFailed { code: Option<i32>, text: String },
     /// This many tables exist and none is remembered: nothing is written.
     SeveralTables(usize),
     /// The game exited: the relay is stopped and the handles are closed.
@@ -344,13 +356,10 @@ impl Watcher {
                     self.table = None;
                     return 0;
                 }
-                TableState::Original => {
-                    if keys::write(memory, table, self.group, &self.key) {
-                        emit(Event::KeyRewritten);
-                    } else {
-                        self.write_failed(emit);
-                    }
-                }
+                TableState::Original => match keys::write(memory, table, self.group, &self.key) {
+                    Ok(()) => emit(Event::KeyRewritten),
+                    Err(e) => self.write_failed(emit, &e),
+                },
                 TableState::Patched => {}
             }
         } else if burst || self.next_scan.map_or(true, |at| now >= at) {
@@ -362,14 +371,13 @@ impl Watcher {
                 // The scan read that table a while ago (a scan of the whole game takes time): look at it once more
                 // right before the first write, so that the key never goes where the game no longer keeps a table.
                 match keys::state(memory, found[0], self.group, &self.key) {
-                    TableState::Original => {
-                        if keys::write(memory, found[0], self.group, &self.key) {
+                    TableState::Original => match keys::write(memory, found[0], self.group, &self.key) {
+                        Ok(()) => {
                             self.table = Some(found[0]);
                             emit(Event::KeyWritten);
-                        } else {
-                            self.write_failed(emit);
                         }
-                    }
+                        Err(e) => self.write_failed(emit, &e),
+                    },
                     TableState::Patched => {
                         // it holds the server key already (an earlier session wrote it): guard it, write nothing
                         self.table = Some(found[0]);
@@ -389,10 +397,13 @@ impl Watcher {
         }
     }
 
-    fn write_failed(&mut self, emit: &dyn Fn(Event)) {
+    fn write_failed(&mut self, emit: &dyn Fn(Event), error: &std::io::Error) {
         if !self.write_fail_said {
             self.write_fail_said = true;
-            emit(Event::WriteFailed);
+            emit(Event::WriteFailed {
+                code: error.raw_os_error(),
+                text: error.to_string(),
+            });
         }
     }
 }
@@ -549,7 +560,7 @@ mod tests {
             self.memory.read(address, buf)
         }
 
-        fn write(&self, address: u64, data: &[u8]) -> bool {
+        fn write(&self, address: u64, data: &[u8]) -> std::io::Result<()> {
             self.memory.write(address, data)
         }
     }
@@ -584,7 +595,9 @@ mod tests {
         // an earlier session (or another launcher) wrote the key: it is not written again
         let memory = FakeMemory::new(8192);
         memory.put_table(1000);
-        assert!(memory.write(memory.base() + (1000 + KEY_AT) as u64, &test_key()));
+        assert!(memory
+            .write(memory.base() + (1000 + KEY_AT) as u64, &test_key())
+            .is_ok());
         memory.set_writable(false); // a write now would fail, and be said
         let mut rounds = Rounds::new();
         assert_eq!(rounds.step(0, &memory, 0, ""), (500, vec![Event::KeyWritten]));
@@ -677,7 +690,11 @@ mod tests {
         memory.put_table(1000);
         memory.set_writable(false);
         let mut rounds = Rounds::new();
-        assert_eq!(rounds.step(0, &memory, 0, ""), (500, vec![Event::WriteFailed]));
+        let denied = Event::WriteFailed {
+            code: Some(5),
+            text: std::io::Error::from_raw_os_error(5).to_string(),
+        };
+        assert_eq!(rounds.step(0, &memory, 0, ""), (500, vec![denied]));
         assert_eq!(rounds.step(3000, &memory, 0, ""), (500, vec![]));
         memory.set_writable(true);
         assert_eq!(rounds.step(6000, &memory, 0, ""), (500, vec![Event::KeyWritten]));
@@ -1138,7 +1155,13 @@ mod tests {
         let req = request(dir.path());
         let gone = Decision::Attach(system.games[0].clone());
         let (emit, _said) = events();
-        assert_eq!(start(&req, &gone, &system, emit).err(), Some(StartError::Open));
+        match start(&req, &gone, &system, emit).err() {
+            Some(StartError::Open { code, text }) => {
+                assert!(code.is_some(), "{text}"); // Windows says why (the process has ended)
+                assert!(text.contains("(os error"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
         assert!(ports_are_free(&req));
     }
 
@@ -1277,6 +1300,22 @@ mod tests {
             .text()
             .contains("ForeverLauncher.wtf: denied"));
         assert!(StartError::Launch("denied".into()).text().contains("Wow.exe: denied"));
-        assert!(StartError::Open.text().contains("same Windows user"));
+        let denied = StartError::Open {
+            code: Some(5),
+            text: "Access is denied. (os error 5)".into(),
+        };
+        assert_eq!(
+            denied.text(),
+            "Could not open the game process: Access is denied. (os error 5). The game probably runs as \
+             administrator: start the game and the launcher the same way. The game keeps running."
+        );
+        let gone = StartError::Open {
+            code: Some(87),
+            text: "The parameter is incorrect. (os error 87)".into(),
+        };
+        assert_eq!(
+            gone.text(),
+            "Could not open the game process: The parameter is incorrect. (os error 87)."
+        );
     }
 }

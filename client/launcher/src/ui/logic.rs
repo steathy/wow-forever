@@ -110,10 +110,17 @@ pub fn view_of_event(event: &Event, server: &str) -> StatusView {
             "Server key written. If the first login fails, log in again without closing the game.",
         ),
         Event::KeyRewritten => StatusView::new(Dot::Green, "The game put its own key back: server key written again."),
-        Event::WriteFailed => StatusView::new(
-            Dot::Red,
-            "Could not write the server key into the game (does it run as administrator?).",
-        ),
+        Event::WriteFailed { code, text } => {
+            let hint = if *code == Some(5) {
+                " Does the game run as administrator?"
+            } else {
+                ""
+            };
+            StatusView::new(
+                Dot::Red,
+                format!("Could not write the server key into the game: {text}.{hint}"),
+            )
+        }
         Event::SeveralTables(n) => {
             StatusView::new(Dot::Amber, format!("{n} key tables found: waiting for one key table."))
         }
@@ -294,7 +301,10 @@ mod tests {
                 port: 1119,
                 error: "x".into(),
             }]),
-            StartError::Open,
+            StartError::Open {
+                code: Some(5),
+                text: "x".into(),
+            },
         ] {
             let view = view_of_start_error(&error);
             assert_eq!((view.dot, view.fix), (Dot::Red, Fix::None), "{error:?}");
@@ -354,8 +364,26 @@ mod tests {
             .contains("If the first login fails, log in again"));
         assert_eq!(view(Event::KeyRewritten).dot, Dot::Green);
         assert!(view(Event::KeyRewritten).text.contains("put its own key back"));
-        assert_eq!(view(Event::WriteFailed).dot, Dot::Red);
-        assert!(view(Event::WriteFailed).text.contains("does it run as administrator?"));
+        let denied = Event::WriteFailed {
+            code: Some(5),
+            text: "Access is denied. (os error 5)".into(),
+        };
+        assert_eq!(
+            view(denied),
+            StatusView::new(
+                Dot::Red,
+                "Could not write the server key into the game: Access is denied. (os error 5). Does the game run as \
+                 administrator?"
+            )
+        );
+        let partial = Event::WriteFailed {
+            code: Some(299),
+            text: "Only part of a request was completed. (os error 299)".into(),
+        };
+        assert_eq!(
+            view(partial).text,
+            "Could not write the server key into the game: Only part of a request was completed. (os error 299)."
+        );
         assert_eq!(
             view(Event::SeveralTables(2)),
             StatusView::new(Dot::Amber, "2 key tables found: waiting for one key table.")

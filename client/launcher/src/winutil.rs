@@ -27,6 +27,22 @@ pub fn from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
+/// The Windows error number inside an HRESULT of the form `0x8007xxxx` (`HRESULT_FROM_WIN32`); any other value is
+/// returned as it is.
+pub fn win32_code(hresult: i32) -> i32 {
+    if (hresult as u32) & 0xFFFF_0000 == 0x8007_0000 {
+        hresult & 0xFFFF
+    } else {
+        hresult
+    }
+}
+
+/// A `windows` call's error as an `io::Error` that carries the Windows error number, so that it prints Windows' own
+/// text and "(os error N)".
+pub fn io_error(error: &windows::core::Error) -> io::Error {
+    io::Error::from_raw_os_error(win32_code(error.code().0))
+}
+
 /// The System32 folder, from `GetSystemDirectoryW` (it never fails in practice; the fallback is fixed too). Not from
 /// `%SystemRoot%`: the elevated helper inherits the user's environment variables, which the user can set.
 pub fn system_directory() -> PathBuf {
@@ -95,6 +111,16 @@ mod tests {
         assert_eq!(from_wide(&[97, 0, 98]), "a");
         assert_eq!(from_wide(&[97, 98]), "ab");
         assert_eq!(from_wide(&[]), "");
+    }
+
+    #[test]
+    fn a_windows_error_keeps_its_number() {
+        assert_eq!(win32_code(0x8007_0005u32 as i32), 5);
+        assert_eq!(win32_code(0x8007_2741u32 as i32), 10049);
+        assert_eq!(win32_code(0x800B_0109u32 as i32), 0x800B_0109u32 as i32); // not a Windows error: kept
+        assert_eq!(win32_code(87), 87);
+        let error = windows::core::Error::from(windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult());
+        assert_eq!(io_error(&error).raw_os_error(), Some(5));
     }
 
     #[test]

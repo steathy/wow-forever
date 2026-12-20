@@ -6,6 +6,7 @@
 //! table the game builds while the world loads crashed it.
 
 use std::ffi::c_void;
+use std::io;
 
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -80,8 +81,8 @@ pub trait Memory {
     fn region(&self, address: u64) -> Option<Region>;
     /// Reads into `buf`; the number of bytes read, or `None` when the read failed.
     fn read(&self, address: u64, buf: &mut [u8]) -> Option<usize>;
-    /// Writes all of `data`, or reports `false`.
-    fn write(&self, address: u64, data: &[u8]) -> bool;
+    /// Writes all of `data`; the error says why not (from Windows, for a real process).
+    fn write(&self, address: u64, data: &[u8]) -> io::Result<()>;
 }
 
 /// Searches a process's memory for key tables, with one buffer for every scan.
@@ -169,13 +170,24 @@ pub fn state(memory: &dyn Memory, table: u64, group: u32, key: &[u8; 32]) -> Tab
 }
 
 /// Writes the key into the record of the region group and reads the table back. `group` is 1-12; for any other
-/// nothing is written: this writes into another process's memory, so it never writes outside the table.
-pub fn write(memory: &dyn Memory, table: u64, group: u32, key: &[u8; 32]) -> bool {
+/// nothing is written: this writes into another process's memory, so it never writes outside the table. The error
+/// says why the key is not in the table.
+pub fn write(memory: &dyn Memory, table: u64, group: u32, key: &[u8; 32]) -> io::Result<()> {
     if !is_group(group) {
-        return false;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("region group {group} is outside 1-12"),
+        ));
     }
     let at = table + (group as u64 - 1) * RECORD_SIZE as u64 + 4;
-    memory.write(at, key) && state(memory, table, group, key) == TableState::Patched
+    memory.write(at, key)?;
+    if state(memory, table, group, key) != TableState::Patched {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            "the key did not read back from the table",
+        ));
+    }
+    Ok(())
 }
 
 /// Another process, opened with the rights the watcher needs: query information, VM read, write and operation,
@@ -188,13 +200,14 @@ pub struct ProcessMemory {
 unsafe impl Send for ProcessMemory {}
 
 impl ProcessMemory {
-    /// `None` when the process cannot be opened (it ended, or it runs as administrator and the launcher does not).
-    pub fn open(pid: u32) -> Option<ProcessMemory> {
+    /// Windows' error when the process cannot be opened (for example: it ended, or it runs as administrator and the
+    /// launcher does not).
+    pub fn open(pid: u32) -> io::Result<ProcessMemory> {
         let access =
             PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_SYNCHRONIZE;
         unsafe { OpenProcess(access, false, pid) }
-            .ok()
             .map(|handle| ProcessMemory { handle })
+            .map_err(|e| crate::winutil::io_error(&e))
     }
 
     /// Waits up to `ms` milliseconds for the process to end; true when it has ended.
@@ -242,10 +255,10 @@ impl Memory for ProcessMemory {
         Some(got)
     }
 
-    fn write(&self, address: u64, data: &[u8]) -> bool {
+    fn write(&self, address: u64, data: &[u8]) -> io::Result<()> {
         let mut done = 0usize;
         let at = address as usize as *const c_void;
-        let ok = unsafe {
+        unsafe {
             WriteProcessMemory(
                 self.handle,
                 at,
@@ -253,8 +266,15 @@ impl Memory for ProcessMemory {
                 data.len(),
                 Some(&mut done),
             )
-        };
-        ok.is_ok() && done == data.len()
+        }
+        .map_err(|e| crate::winutil::io_error(&e))?;
+        if done != data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("only {done} of {} bytes were written", data.len()),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -418,7 +438,7 @@ mod tests {
         let (table, key) = (memory.base() + 1000, test_key());
         let before = memory.bytes(1000, TABLE_SIZE);
         assert_eq!(state(&memory, table, 8, &key), TableState::Original);
-        assert!(write(&memory, table, 8, &key));
+        assert!(write(&memory, table, 8, &key).is_ok());
         assert_eq!(state(&memory, table, 8, &key), TableState::Patched);
 
         // only the 32 key bytes of record 8 changed
@@ -440,7 +460,7 @@ mod tests {
         let before = memory.bytes(0, 4096);
         for group in [0, 13, u32::MAX] {
             assert_eq!(state(&memory, table, group, &key), TableState::Invalid, "group {group}");
-            assert!(!write(&memory, table, group, &key), "group {group}");
+            assert!(write(&memory, table, group, &key).is_err(), "group {group}");
             assert_eq!(memory.bytes(0, 4096), before, "group {group}"); // not one byte changed
         }
     }
@@ -450,7 +470,8 @@ mod tests {
         let memory = FakeMemory::new(4096);
         memory.put_table(1000);
         memory.set_writable(false);
-        assert!(!write(&memory, memory.base() + 1000, 8, &test_key()));
+        let refused = write(&memory, memory.base() + 1000, 8, &test_key()).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(5)); // the fake refuses as Windows does: access denied
         assert_eq!(
             state(&memory, memory.base() + 1000, 8, &test_key()),
             TableState::Original
@@ -465,7 +486,7 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:x?}");
         let key = test_key();
         assert_eq!(state(&memory, found[0], 8, &key), TableState::Original);
-        assert!(write(&memory, found[0], 8, &key));
+        assert!(write(&memory, found[0], 8, &key).is_ok());
         assert_eq!(state(&memory, found[0], 8, &key), TableState::Patched);
         assert!(
             standin.wait_for(|keys| keys.len() == 1 && keys[0] == hex(&key)),
