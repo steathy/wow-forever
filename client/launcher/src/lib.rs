@@ -4,6 +4,7 @@ use std::ffi::OsString;
 
 pub mod detect;
 pub mod display;
+pub mod relay;
 pub mod settings;
 #[cfg(test)]
 pub(crate) mod testutil;
