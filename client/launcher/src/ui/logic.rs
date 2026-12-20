@@ -2,6 +2,7 @@
 //! close button does; the Resolution list. No window is needed for any of it.
 
 use crate::check::Status;
+use crate::keys::GameProcess;
 use crate::session::{Event, StartError};
 use crate::settings::Resolution;
 
@@ -102,6 +103,29 @@ pub fn running_text(pid: u32) -> String {
          when you press Log in."
     )
 }
+
+/// The advisory checks are red: the reason, and the question.
+pub fn advisory_question(status: &Status) -> String {
+    format!("{}\n\nPlay anyway?", status.text())
+}
+
+/// One game is running already: which one, and what attaching does.
+pub fn attach_question(game: &GameProcess) -> String {
+    let which = if game.path.is_empty() {
+        format!("process {}", game.pid)
+    } else {
+        format!("process {}, {}", game.pid, game.path)
+    };
+    format!(
+        "The game is already running ({which}).\n\nAttach to it? The launcher then runs the login relay and writes \
+         the server key for that game. The game's settings file is not changed."
+    )
+}
+
+/// Exit from the tray while the game runs.
+pub const EXIT_QUESTION: &str = "The game is still running.\n\nIf the launcher exits, the login relay and the key \
+                                 watcher stop. The game keeps running, but you cannot log in again until the launcher \
+                                 runs again and attaches to it.\n\nExit the launcher?";
 
 /// The dot's colour as a COLORREF (0x00BBGGRR).
 pub fn dot_color(dot: Dot) -> u32 {
@@ -356,5 +380,27 @@ mod tests {
         assert_eq!(tray_tip(false), "WoW Forever Launcher");
         assert!(tray_tip(true).contains("the game is running"));
         assert!(tray_tip(true).len() < 128 && CHECKING.starts_with("Checking"));
+    }
+
+    #[test]
+    fn the_questions_say_what_happens() {
+        let advisory = advisory_question(&Status::Unreachable("198.51.100.10:1119: timed out".into()));
+        assert!(advisory.starts_with("Server not reachable: 198.51.100.10:1119: timed out"));
+        assert!(advisory.ends_with("Play anyway?"));
+
+        let with_path = attach_question(&GameProcess {
+            pid: 4242,
+            path: r"C:\Games\_forever_\Wow.exe".into(),
+        });
+        assert!(with_path.contains(r"process 4242, C:\Games\_forever_\Wow.exe"));
+        assert!(with_path.contains("Attach to it?") && with_path.contains("settings file is not changed"));
+        let without_path = attach_question(&GameProcess {
+            pid: 4242,
+            path: String::new(),
+        });
+        assert!(without_path.contains("(process 4242)"));
+
+        assert!(EXIT_QUESTION.contains("The game is still running") && EXIT_QUESTION.ends_with("Exit the launcher?"));
+        assert!(EXIT_QUESTION.contains("cannot log in again until the launcher runs again and attaches"));
     }
 }

@@ -1,8 +1,10 @@
 //! The window: native Win32 controls, a GDI header and status line, the tray icon.
+mod admin;
 pub mod controls;
 pub mod dialogs;
 pub mod layout;
 pub mod logic;
+mod play;
 pub mod startup;
 pub mod tray;
 
@@ -32,20 +34,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsDialogMessageW, KillTimer,
     LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CW_USEDEFAULT,
-    GA_ROOT, GWLP_USERDATA, HICON, IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONWARNING, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG, NONCLIENTMETRICSW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_DESTROY, WM_DPICHANGED, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    GA_ROOT, GWLP_USERDATA, HICON, IDC_ARROW, IDYES, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG, NONCLIENTMETRICSW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
 use self::layout::{
-    ID_BROWSE, ID_DETECT, ID_FIX, ID_FULLSCREEN, ID_GAME, ID_LOGIN_PORT, ID_RESOLUTION, ID_REST_PORT, ID_SERVER,
-    ID_STARTUP, ID_TRAY, ID_WINDOWED,
+    ID_BROWSE, ID_DETECT, ID_FIX, ID_FULLSCREEN, ID_GAME, ID_LOGIN_PORT, ID_PLAY, ID_RESOLUTION, ID_REST_PORT,
+    ID_SERVER, ID_STARTUP, ID_TRAY, ID_WINDOWED,
 };
 use self::logic::{CloseAction, Dot, Fix, StatusView};
 use crate::check::{self, Sequencer, Status};
-use crate::session::PlayGate;
+use crate::elevate::Outcome;
+use crate::session::{Decision, Event, PlayGate, PlayRequest, Session, StartError};
 use crate::settings::{Display, Resolution, Settings};
 use crate::winutil::wide;
 use crate::{detect, display, wtf};
@@ -77,6 +80,15 @@ fn window_style() -> WINDOW_STYLE {
 pub(crate) enum Note {
     /// A status check's result, with the number of its request.
     Status { seq: u64, status: Status },
+    /// Play's checks are done: the hard checks with the Attach/launch decision, and (if they passed) the status.
+    Preflight {
+        result: Result<Decision, StartError>,
+        status: Option<Status>,
+    },
+    /// The key watcher reports.
+    Session(Event),
+    /// The elevated helper is done.
+    Elevated { task: admin::HelperTask, outcome: Outcome },
 }
 
 /// The window's mailbox: any thread posts a note; the window's thread handles it.
@@ -125,6 +137,14 @@ struct App {
     /// Explorer's "the taskbar was created again" message: the tray icon must be added again.
     taskbar_created: u32,
     show_message: u32,
+    /// The running session: the relay and the key watcher.
+    session: RefCell<Option<Session>>,
+    /// What Play was pressed with, while its checks run.
+    pending: RefCell<Option<PlayRequest>>,
+    /// The window was closed (X) during a game with the tray checkbox off: exit when the game ends.
+    close_pending: Cell<bool>,
+    /// An elevated helper runs (its UAC prompt may be open).
+    helper_running: Cell<bool>,
 }
 
 /// The exe's icon (resource 1 of launcher.rc); none in a test build.
@@ -199,6 +219,10 @@ impl App {
             notice_shown: Cell::new(false),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             show_message: RegisterWindowMessageW(SHOW_MESSAGE),
+            session: RefCell::new(None),
+            pending: RefCell::new(None),
+            close_pending: Cell::new(false),
+            helper_running: Cell::new(false),
         }
     }
 
@@ -523,6 +547,9 @@ impl App {
                     self.set_view(logic::view_of_status(&status));
                 }
             }
+            Note::Preflight { result, status } => self.on_preflight(result, status),
+            Note::Session(event) => self.on_session_event(event),
+            Note::Elevated { task, outcome } => self.on_elevated(task, outcome),
         }
     }
 
@@ -545,6 +572,8 @@ impl App {
             }
             (ID_BROWSE, controls::BN_CLICKED) => self.browse(),
             (ID_DETECT, controls::BN_CLICKED) => self.detect(),
+            (ID_PLAY, controls::BN_CLICKED) => self.play(),
+            (ID_FIX, controls::BN_CLICKED) => self.fix(),
             _ => {}
         }
     }
@@ -568,6 +597,7 @@ impl App {
         match mouse_message {
             WM_LBUTTONUP => self.show(),
             WM_RBUTTONUP => match tray::menu(self.hwnd, !self.gate.is_busy()) {
+                Some(tray::MENU_PLAY) => self.play(),
                 Some(tray::MENU_OPEN) => self.show(),
                 Some(tray::MENU_EXIT) => self.exit(),
                 _ => {}
@@ -582,10 +612,14 @@ impl App {
         let tray_on_close = self.settings.borrow().tray_on_close;
         match logic::on_close(self.gate.is_busy(), tray_on_close, self.notice_shown.get()) {
             CloseAction::Exit => self.exit(),
-            CloseAction::Hide { notice, .. } => {
+            CloseAction::Hide {
+                notice,
+                exit_when_game_ends,
+            } => {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
+                self.close_pending.set(exit_when_game_ends); // the latest close decides
                 if notice {
                     self.notice_shown.set(true);
                     let text = "The login relay and the key watcher stay in the tray while the game runs.";
@@ -595,8 +629,13 @@ impl App {
         }
     }
 
-    /// Ends the launcher.
+    /// Ends the launcher. While the game runs it asks first: the relay and the key watcher stop with it.
+    /// `DestroyWindow` is the last thing done here, and nothing else destroys the main window (rule 3 of Task 13).
     fn exit(&self) {
+        let game_running = self.session.borrow().is_some();
+        if game_running && self.message(logic::EXIT_QUESTION, MB_YESNO | MB_ICONWARNING) != IDYES {
+            return;
+        }
         self.flush_edits();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -604,6 +643,8 @@ impl App {
     }
 
     fn on_destroy(&self) {
+        let session = self.session.borrow_mut().take();
+        drop(session); // stops the relay and the key watcher; the game keeps running
         tray::remove(self.hwnd);
         unsafe {
             let _ = DeleteObject(self.body_font.get());
