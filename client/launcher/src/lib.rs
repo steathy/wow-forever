@@ -28,7 +28,7 @@ pub const DEFAULT_REGION_GROUP: u32 = 8;
 /// Runs the launcher with the command-line arguments (without the exe name). Returns the exit code.
 pub fn run(args: &[OsString]) -> i32 {
     match elevate::parse_args(args) {
-        Some(elevate::Mode::Window { .. }) => 0, // the window arrives with the `ui` module
+        Some(elevate::Mode::Window { tray }) => ui::run(tray),
         Some(elevate::Mode::HostsAdd) => elevate::hosts::run(),
         Some(elevate::Mode::TrustCa { file, sha256 }) => elevate::cacert::run(&file, &sha256),
         None => elevate::EXIT_USAGE,
