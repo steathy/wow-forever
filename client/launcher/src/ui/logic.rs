@@ -44,6 +44,21 @@ impl StatusView {
     }
 }
 
+/// The status row's one button follows the status line's fix: with a wrong portal, or a server CA that is not
+/// trusted, Play cannot log in anyway, so the button offers the fix instead. Its label:
+pub fn button_label(fix: Fix) -> &'static str {
+    match fix {
+        Fix::None => "Play",
+        Fix::Hosts => "Fix hosts…",
+        Fix::Ca => "Trust CA…",
+    }
+}
+
+/// What a click on it does: Play when nothing needs fixing, the fix otherwise. The tray menu's Play always plays.
+pub fn button_plays(fix: Fix) -> bool {
+    fix == Fix::None
+}
+
 /// Shown while a check runs.
 pub const CHECKING: &str = "Checking…";
 
@@ -272,6 +287,24 @@ mod tests {
             assert_eq!((view.dot, view.fix), (Dot::Red, Fix::None), "{error:?}");
             assert_eq!(view.text, error.text());
         }
+    }
+
+    #[test]
+    fn the_button_plays_when_nothing_needs_fixing() {
+        assert_eq!(button_label(Fix::None), "Play");
+        assert!(button_plays(Fix::None));
+    }
+
+    #[test]
+    fn the_button_fixes_the_hosts_line_when_the_portal_is_wrong() {
+        assert_eq!(button_label(Fix::Hosts), "Fix hosts…");
+        assert!(!button_plays(Fix::Hosts));
+    }
+
+    #[test]
+    fn the_button_trusts_the_ca_when_the_servers_ca_is_not_trusted() {
+        assert_eq!(button_label(Fix::Ca), "Trust CA…");
+        assert!(!button_plays(Fix::Ca));
     }
 
     #[test]

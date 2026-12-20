@@ -1,5 +1,5 @@
-//! The button beside the status line: the hosts fix and Trust CA, each through one UAC prompt, and the dialog
-//! that asks for the CA certificate and its fingerprint.
+//! The fixes the status row's button offers instead of Play: the hosts fix and Trust CA, each through one UAC
+//! prompt, and the dialog that asks for the CA certificate and its fingerprint.
 use std::ffi::c_void;
 use std::path::Path;
 use std::thread;
@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_SYSMENU,
 };
 
-use super::layout::{self, Item, Kind, ID_FIX};
+use super::layout::{self, Item, Kind};
 use super::logic::{Dot, Fix, StatusView};
 use super::{controls, dialogs, App, Note};
 use crate::elevate::{self, cacert, hosts, Outcome};
@@ -31,7 +31,7 @@ pub(crate) enum HelperTask {
 }
 
 impl App {
-    /// The button beside the status line.
+    /// The status row's button when it offers a fix ("Fix hosts…" or "Trust CA…").
     pub(super) fn fix(&self) {
         let fix = self.view.borrow().fix; // copied out: no borrow may live across what follows
         match fix {
@@ -47,7 +47,7 @@ impl App {
         if self.helper_running.replace(true) {
             return; // one prompt at a time (and the copy, unused, is removed here)
         }
-        controls::enable(self.hwnd, ID_FIX, false);
+        self.update_button(); // off while the helper runs
         let inbox = self.inbox.clone();
         let owner = self.hwnd.0 as isize;
         thread::spawn(move || {
@@ -60,7 +60,7 @@ impl App {
     /// The elevated helper is done.
     pub(super) fn on_elevated(&self, task: HelperTask, outcome: Outcome) {
         self.helper_running.set(false);
-        controls::enable(self.hwnd, ID_FIX, true);
+        self.update_button(); // on again, unless Play began meanwhile (from the tray menu)
         if outcome == Outcome::Exit(elevate::EXIT_OK) {
             self.request_status(); // the status check runs again: green, or the next thing to fix
             return;
@@ -69,7 +69,7 @@ impl App {
             HelperTask::Hosts => hosts::message(&outcome),
             HelperTask::Ca => cacert::message(&outcome),
         };
-        let fix = self.view.borrow().fix; // the button stays: the fix can be tried again
+        let fix = self.view.borrow().fix; // the button keeps its fix: it can be tried again
         let dot = if outcome == Outcome::Cancelled {
             Dot::Amber
         } else {

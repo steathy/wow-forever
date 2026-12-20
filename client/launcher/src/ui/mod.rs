@@ -21,9 +21,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    GetStockObject, GetSysColor, GetSysColorBrush, InvalidateRect, SelectObject, SetBkMode, SetTextColor, COLOR_3DFACE,
-    COLOR_WINDOWTEXT, DRAW_TEXT_FORMAT, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HDC,
-    HFONT, NULL_PEN, PAINTSTRUCT, TRANSPARENT,
+    GetStockObject, GetSysColor, GetSysColorBrush, GetTextMetricsW, InvalidateRect, SelectObject, SetBkMode,
+    SetTextColor, COLOR_3DFACE, COLOR_WINDOWTEXT, DRAW_TEXT_FORMAT, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, HDC, HFONT, NULL_PEN, PAINTSTRUCT, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -42,10 +42,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use self::layout::{
-    ID_BROWSE, ID_DETECT, ID_FIX, ID_FULLSCREEN, ID_GAME, ID_LOGIN_PORT, ID_PLAY, ID_RESOLUTION, ID_REST_PORT,
-    ID_SERVER, ID_STARTUP, ID_TRAY, ID_WINDOWED,
+    ID_BROWSE, ID_DETECT, ID_FULLSCREEN, ID_GAME, ID_LOGIN_PORT, ID_PLAY, ID_RESOLUTION, ID_REST_PORT, ID_SERVER,
+    ID_STARTUP, ID_TRAY, ID_WINDOWED,
 };
-use self::logic::{CloseAction, Dot, Fix, StatusView};
+use self::logic::{CloseAction, Dot, StatusView};
 use crate::check::{self, Sequencer, Status};
 use crate::elevate::Outcome;
 use crate::session::{Decision, Event, PlayGate, PlayRequest, Session, StartError};
@@ -240,7 +240,6 @@ impl App {
         }
         controls::limit_text(self.hwnd, ID_LOGIN_PORT, 5);
         controls::limit_text(self.hwnd, ID_REST_PORT, 5);
-        controls::show(self.hwnd, ID_FIX, false);
         self.apply_dpi(GetDpiForWindow(self.hwnd), None);
         startup::refresh(); // a moved exe updates the Windows-startup path
         let no_game_dir = self.settings.borrow().game_dir.is_empty();
@@ -353,10 +352,14 @@ impl App {
         SelectObject(hdc, previous_brush);
         let _ = DeleteObject(dot);
         SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+        // the first line's vertical centre is the dot's at every DPI: the line height is measured on this DC, with
+        // the status text's font (the body font) selected; a long message wraps to a second line below
+        let mut metrics = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(hdc, &mut metrics);
         let (x, y, w, h) = layout::STATUS_TEXT;
         let text = RECT {
             left: scale(x),
-            top: scale(y),
+            top: layout::text_top(dpi, metrics.tmHeight),
             right: scale(x + w),
             bottom: scale(y + h),
         };
@@ -482,6 +485,13 @@ impl App {
         );
     }
 
+    /// The status row's button, whatever its label, is off while Play's checks or a session run (the play gate is
+    /// busy) and while the elevated helper runs (its UAC prompt may be open).
+    fn update_button(&self) {
+        let on = !self.gate.is_busy() && !self.helper_running.get();
+        controls::enable(self.hwnd, ID_PLAY, on);
+    }
+
     fn browse(&self) {
         let Some(picked) = dialogs::pick(self.hwnd, dialogs::Pick::Folder) else {
             return;
@@ -521,17 +531,9 @@ impl App {
 
     // ---- the status line -----------------------------------------------------------------------------------
 
+    /// Shows a status. The view's fix is also the button's: its label says what a click does (`press`).
     fn set_view(&self, view: StatusView) {
-        controls::set_text(
-            self.hwnd,
-            ID_FIX,
-            if view.fix == Fix::Ca {
-                "Trust CA…"
-            } else {
-                "Fix hosts…"
-            },
-        );
-        controls::show(self.hwnd, ID_FIX, view.fix != Fix::None);
+        controls::set_text(self.hwnd, ID_PLAY, logic::button_label(view.fix));
         *self.view.borrow_mut() = view;
         self.invalidate(Some(status_rect(self.dpi.get())));
     }
@@ -587,9 +589,19 @@ impl App {
             }
             (ID_BROWSE, controls::BN_CLICKED) => self.browse(),
             (ID_DETECT, controls::BN_CLICKED) => self.detect(),
-            (ID_PLAY, controls::BN_CLICKED) => self.play(),
-            (ID_FIX, controls::BN_CLICKED) => self.fix(),
+            (ID_PLAY, controls::BN_CLICKED) => self.press(),
             _ => {}
+        }
+    }
+
+    /// The status row's button: Play, or the fix that the status line names ("Fix hosts…", "Trust CA…"), as its
+    /// label says. The tray menu's Play calls `play` itself.
+    fn press(&self) {
+        let fix = self.view.borrow().fix; // copied out: no borrow may live across what follows (rule 2 of Task 13)
+        if logic::button_plays(fix) {
+            self.play();
+        } else {
+            self.fix();
         }
     }
 

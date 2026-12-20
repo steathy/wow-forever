@@ -7,8 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::layout::{
-    ID_BROWSE, ID_DETECT, ID_FULLSCREEN, ID_GAME, ID_LOGIN_PORT, ID_PLAY, ID_RESOLUTION, ID_REST_PORT, ID_SERVER,
-    ID_WINDOWED,
+    ID_BROWSE, ID_DETECT, ID_FULLSCREEN, ID_GAME, ID_LOGIN_PORT, ID_RESOLUTION, ID_REST_PORT, ID_SERVER, ID_WINDOWED,
 };
 use super::logic::{self, Dot, StatusView};
 use super::{controls, tray, App, Note};
@@ -17,7 +16,7 @@ use crate::display;
 use crate::session::{self, Decision, Event, PlayRequest, RealSystem, StartError};
 
 impl App {
-    /// The Play button, and Play in the tray menu.
+    /// The button when it says "Play" (`press`), and Play in the tray menu.
     pub(super) fn play(&self) {
         if !self.gate.try_begin() {
             return; // one session at a time: a second click does nothing
@@ -131,7 +130,8 @@ impl App {
         }
     }
 
-    /// While a session starts or runs, what it was started with cannot be changed, and Play is off.
+    /// While a session starts or runs, what it was started with cannot be changed, and Play is off. Called right
+    /// after the play gate changes, so the button's rule (`update_button`) sees the same state.
     pub(super) fn set_running(&self, running: bool) {
         for id in [
             ID_GAME,
@@ -143,10 +143,10 @@ impl App {
             ID_WINDOWED,
             ID_FULLSCREEN,
             ID_RESOLUTION,
-            ID_PLAY,
         ] {
             controls::enable(self.hwnd, id, !running);
         }
+        self.update_button(); // also off while the elevated helper runs
         if !running {
             self.update_enabled(); // the Resolution list has its own rule
         }
