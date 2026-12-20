@@ -155,6 +155,8 @@ struct App {
     read_error: Option<String>,
     /// Ticks of the tray icon's retry timer so far.
     tray_tries: Cell<u32>,
+    /// The Trust CA dialog's own font after it moved to a monitor with another DPI (null until then).
+    dialog_font: Cell<HFONT>,
 }
 
 /// The exe's icon (resource 1 of launcher.rc); none in a test build.
@@ -238,6 +240,7 @@ impl App {
             closed: Cell::new(false),
             read_error: read_error.map(|e| logic::settings_unreadable(&e.to_string())),
             tray_tries: Cell::new(0),
+            dialog_font: Cell::new(HFONT::default()),
         }
     }
 
@@ -731,6 +734,10 @@ impl App {
         unsafe {
             let _ = DeleteObject(self.body_font.get());
             let _ = DeleteObject(self.header_font.get());
+            let dialog_font = self.dialog_font.get(); // an owned Trust CA dialog is destroyed with the window
+            if !dialog_font.0.is_null() {
+                let _ = DeleteObject(dialog_font);
+            }
         }
     }
 }

@@ -112,6 +112,29 @@ pub fn view_of_helper(outcome: &Outcome, text: String, fix: Fix) -> StatusView {
     }
 }
 
+/// Where a helper result that is not a plain success is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HelperRoute {
+    pub status_line: bool,
+    pub message_box: bool,
+}
+
+/// During a session the status line belongs to the session, and a hidden window's line is replaced by a status
+/// check as soon as the window is opened: then the result goes to a message box. A cancelled prompt needs no box
+/// (the user just answered it).
+pub fn helper_route(outcome: &Outcome, session_busy: bool, window_visible: bool) -> HelperRoute {
+    let cancelled = *outcome == Outcome::Cancelled;
+    HelperRoute {
+        status_line: !session_busy,
+        message_box: !cancelled && (session_busy || !window_visible),
+    }
+}
+
+/// The message box when the Trust CA window cannot be created. `error`: Windows' text.
+pub fn dialog_failed(error: &str) -> String {
+    format!("The Trust CA window could not be opened: {error}.")
+}
+
 pub fn view_of_start_error(error: &StartError) -> StatusView {
     let fix = if matches!(error, StartError::Portal(_)) {
         Fix::Hosts
@@ -473,6 +496,26 @@ mod tests {
         assert_eq!(tray_retry(false, TRAY_TRIES), TrayRetry::GiveUp);
         assert_eq!(tray_retry(true, TRAY_TRIES), TrayRetry::Done);
         assert_eq!(TRAY_RETRY_MS * TRAY_TRIES, 120_000);
+    }
+
+    #[test]
+    fn a_helper_failure_goes_to_a_box_when_the_status_line_would_lose_it() {
+        let failed = Outcome::Exit(elevate::exit_code(elevate::EXIT_HOSTS_WRITE, Some(5)));
+        let route = |outcome: &Outcome, busy: bool, visible: bool| {
+            let r = helper_route(outcome, busy, visible);
+            (r.status_line, r.message_box)
+        };
+        assert_eq!(route(&failed, false, true), (true, false)); // the usual case: the status line
+        assert_eq!(route(&failed, true, true), (false, true)); // a session holds the line: a box
+        assert_eq!(route(&failed, false, false), (true, true)); // hidden: reopening would replace the line
+        assert_eq!(route(&failed, true, false), (false, true));
+        assert_eq!(route(&Outcome::Failed("x".into()), false, false), (true, true));
+        assert_eq!(route(&Outcome::Cancelled, false, false), (true, false)); // no box for a cancelled prompt
+        assert_eq!(route(&Outcome::Cancelled, true, true), (false, false));
+        assert_eq!(
+            dialog_failed("Not enough memory. (os error 8)"),
+            "The Trust CA window could not be opened: Not enough memory. (os error 8)."
+        );
     }
 
     #[test]

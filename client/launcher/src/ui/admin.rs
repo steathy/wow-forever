@@ -6,15 +6,15 @@ use std::thread;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetSysColorBrush, COLOR_3DFACE};
+use windows::Win32::Graphics::Gdi::{DeleteObject, GetSysColorBrush, COLOR_3DFACE, HFONT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect, LoadCursorW, MessageBoxW,
-    RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW,
-    MB_ICONWARNING, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_NCCREATE, WNDCLASSEXW, WS_CAPTION, WS_POPUP,
-    WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, LoadCursorW,
+    MessageBoxW, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
+    GWLP_USERDATA, IDC_ARROW, MB_ICONWARNING, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_DPICHANGED, WM_NCCREATE, WNDCLASSEXW, WS_CAPTION, WS_POPUP, WS_SYSMENU,
 };
 
 use super::layout::{self, Item, Kind};
@@ -69,8 +69,15 @@ impl App {
             HelperTask::Hosts => hosts::message(&outcome),
             HelperTask::Ca => cacert::message(&outcome),
         };
-        let fix = self.view.borrow().fix; // the button's fix before the helper
-        self.set_view(logic::view_of_helper(&outcome, text, fix));
+        let visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        let route = logic::helper_route(&outcome, self.gate.is_busy(), visible);
+        if route.status_line {
+            let fix = self.view.borrow().fix; // the button's fix before the helper
+            self.set_view(logic::view_of_helper(&outcome, text.clone(), fix));
+        }
+        if route.message_box {
+            self.message(&text, MB_ICONWARNING);
+        }
     }
 }
 
@@ -177,7 +184,14 @@ unsafe fn open_trust_dialog(app: &App) {
         instance,
         Some(app as *const App as *const c_void),
     );
-    let Ok(dialog) = created else { return };
+    let dialog = match created {
+        Ok(dialog) => dialog,
+        Err(e) => {
+            let text = logic::dialog_failed(&crate::winutil::io_error(&e).to_string());
+            app.message(&text, MB_ICONWARNING);
+            return;
+        }
+    };
     for item in DIALOG_ITEMS {
         controls::create(dialog, item);
         controls::place(dialog, item, dpi, app.body_font.get());
@@ -192,6 +206,33 @@ unsafe fn close_trust_dialog(app: &App, dialog: HWND) {
     let _ = EnableWindow(app.hwnd, true);
     let _ = SetForegroundWindow(app.hwnd);
     let _ = DestroyWindow(dialog);
+    let font = app.dialog_font.replace(HFONT::default()); // its controls are gone with it
+    if !font.0.is_null() {
+        let _ = DeleteObject(font);
+    }
+}
+
+/// The dialog moved to a monitor with another DPI: its own font for that DPI, the controls placed with the main
+/// window's scaling, and the rectangle Windows suggests.
+unsafe fn rescale_dialog(app: &App, dialog: HWND, dpi: u32, suggested: &RECT) {
+    let (font, title) = super::make_fonts(dpi);
+    let _ = DeleteObject(title); // the dialog has no header
+    for item in DIALOG_ITEMS {
+        controls::place(dialog, item, dpi, font);
+    }
+    let old = app.dialog_font.replace(font);
+    if !old.0.is_null() {
+        let _ = DeleteObject(old);
+    }
+    let _ = SetWindowPos(
+        dialog,
+        None,
+        suggested.left,
+        suggested.top,
+        suggested.right - suggested.left,
+        suggested.bottom - suggested.top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
 }
 
 /// "Trust…": the checks of trust-ca.ps1 first here, without administrator rights; only a certificate that
@@ -248,6 +289,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             _ => {}
         },
         WM_CLOSE => close_trust_dialog(app, hwnd),
+        WM_DPICHANGED => {
+            let suggested = *(lparam.0 as *const RECT);
+            rescale_dialog(app, hwnd, ((wparam.0 >> 16) & 0xFFFF) as u32, &suggested);
+        }
         _ => return DefWindowProcW(hwnd, message, wparam, lparam),
     }
     LRESULT(0)
