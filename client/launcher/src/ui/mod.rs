@@ -22,9 +22,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, Ellipse, EndPaint,
     FillRect, GetDC, GetStockObject, GetSysColor, GetSysColorBrush, GetTextMetricsW, InflateRect, InvalidateRect,
-    ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, COLOR_3DFACE, COLOR_WINDOWTEXT, DRAW_TEXT_FORMAT,
-    DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HDC, HFONT,
-    NULL_PEN, PAINTSTRUCT, TEXTMETRICW, TRANSPARENT,
+    ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, BACKGROUND_MODE, COLOR_3DFACE, COLOR_WINDOWTEXT,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    HDC, HFONT, NULL_PEN, PAINTSTRUCT, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -250,16 +250,18 @@ fn quit_fill(state: ODS_FLAGS) -> u32 {
 
 /// Paints the Quit game button (`WM_DRAWITEM`): the fill for its state, the label in white in `font`, centred, and a
 /// focus rectangle while it has the keyboard focus (not while Windows hides focus rectangles until a key is used).
-/// The brush made here is freed here, and the DC gets its font back.
+/// The brush made here is freed here, and the DC gets its font, text colour and background mode back.
 unsafe fn paint_quit(hdc: HDC, rect: RECT, state: ODS_FLAGS, font: HFONT, label: &str, dpi: u32) {
     let brush = CreateSolidBrush(COLORREF(quit_fill(state)));
     FillRect(hdc, &rect, brush);
     let _ = DeleteObject(brush);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, COLORREF(QUIT_LABEL));
+    let old_mode = SetBkMode(hdc, TRANSPARENT);
+    let old_color = SetTextColor(hdc, COLORREF(QUIT_LABEL));
     let previous = SelectObject(hdc, font);
     draw_text(hdc, label, rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
     SelectObject(hdc, previous);
+    SetTextColor(hdc, old_color);
+    SetBkMode(hdc, BACKGROUND_MODE(old_mode as u32));
     if state.0 & ODS_FOCUS.0 != 0 && state.0 & ODS_NOFOCUSRECT.0 == 0 {
         let inset = layout::scale(QUIT_FOCUS_INSET, dpi);
         let mut ring = rect;

@@ -315,9 +315,10 @@ impl Game {
         }
     }
 
-    /// Ends the game (exit code 1), unless it has already exited. Windows refuses to end a process that has ended:
-    /// a refusal after which the game has exited is `AlreadyEnded` too. Otherwise Windows' error, also the one it
-    /// gave for the handle at session start.
+    /// Ends the game (exit code 1), unless it has already exited. Windows refuses to end a process that has ended
+    /// or is ending (a second `TerminateProcess` right after a first, or a game in its own exit): a refusal after
+    /// which the game has exited, or exits within `ENDING_WAIT_MS`, is `AlreadyEnded` too. Otherwise Windows' error,
+    /// also the one it gave for the handle at session start.
     pub fn terminate(&self) -> io::Result<Quit> {
         let handle = self.handle.map_err(io::Error::from_raw_os_error)?;
         if has_ended(handle) {
@@ -325,15 +326,24 @@ impl Game {
         }
         match unsafe { TerminateProcess(handle, 1) } {
             Ok(()) => Ok(Quit::Closed),
-            Err(_) if has_ended(handle) => Ok(Quit::AlreadyEnded),
+            Err(_) if ended_within(handle, ENDING_WAIT_MS) => Ok(Quit::AlreadyEnded),
             Err(e) => Err(crate::winutil::io_error(&e)),
         }
     }
 }
 
+/// How long a refused `TerminateProcess` waits for the game to end: a process that is ending refuses it before its
+/// handle is signalled.
+const ENDING_WAIT_MS: u32 = 1000;
+
 /// The process's handle is signalled: it has exited.
 fn has_ended(handle: HANDLE) -> bool {
-    unsafe { WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 }
+    ended_within(handle, 0)
+}
+
+/// The process's handle is signalled within `ms` milliseconds.
+fn ended_within(handle: HANDLE, ms: u32) -> bool {
+    unsafe { WaitForSingleObject(handle, ms) == WAIT_OBJECT_0 }
 }
 
 impl Drop for Game {
@@ -1337,6 +1347,23 @@ mod tests {
     }
 
     #[test]
+    fn a_second_quit_while_the_game_is_ending_is_not_a_refusal() {
+        // TerminateProcess is asynchronous: right after a first one, a second is refused (access denied) before the
+        // handle is signalled; that is the game ending, not an error
+        let dir = game_dir();
+        let system = FakeSystem::new();
+        let req = request(dir.path());
+        let (emit, said) = events();
+        let mut session = start(&req, &Decision::Launch, &system, emit).unwrap();
+        assert!(wait_event(&said, Event::KeyWritten));
+        let game = session.game();
+        assert_eq!(game.terminate().unwrap(), Quit::Closed);
+        assert_eq!(game.terminate().unwrap(), Quit::AlreadyEnded); // before Ended is handled: never an error
+        assert!(wait_event(&said, Event::Ended));
+        session.stop();
+    }
+
+    #[test]
     fn a_game_that_exits_before_the_answer_is_left_to_the_watcher() {
         // the review's case: Quit takes the session's handle and asks; the game exits before the answer, and its
         // Ended is not handled yet
@@ -1359,6 +1386,7 @@ mod tests {
         let refused = Game::open(0xFFFF_FFF0); // no such process
         let error = refused.terminate().unwrap_err();
         assert!(error.raw_os_error().is_some(), "{error}"); // Windows says why
+        assert_eq!(error.raw_os_error(), Some(87), "{error}"); // ERROR_INVALID_PARAMETER, not a raw HRESULT
         assert!(error.to_string().contains("(os error"), "{error}");
         // the same error each time
         assert_eq!(refused.terminate().unwrap_err().raw_os_error(), error.raw_os_error());
