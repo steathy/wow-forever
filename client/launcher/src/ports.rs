@@ -47,7 +47,8 @@ pub struct Owner {
 pub struct Excluded {
     pub start: u16,
     pub end: u16,
-    /// Marked `*` by netsh: an administrator added it (otherwise Windows did, for Hyper-V, WSL or Docker).
+    /// Marked `*` by netsh: an administrator added it (otherwise Windows did, for Hyper-V, WSL or Docker). An
+    /// administered exclusion never refuses a bind, it only keeps Windows from handing the port out.
     pub administered: bool,
 }
 
@@ -56,7 +57,7 @@ pub struct Excluded {
 pub enum Problem {
     /// A program listens on it.
     InUse { port: u16, owner: Owner },
-    /// It lies in an excluded range that netsh shows.
+    /// It lies in a dynamic excluded range that netsh shows (Windows' own, which does refuse a bind).
     Reserved { port: u16, range: Excluded },
     /// "In use" or "access denied", but neither a listener nor a range was found. `error`: Windows' text.
     Unidentified { port: u16, error: String },
@@ -96,8 +97,9 @@ impl Lookup for RealLookup {
     }
 }
 
-/// Turns a failed bind into a `Problem`: an owner if one listens; for "access denied" without one, a range if netsh
-/// shows one; otherwise the error as Windows gave it.
+/// Turns a failed bind into a `Problem`: an owner if one listens; for "access denied" without one, a dynamic range if
+/// netsh shows one (an administered range does not refuse a bind, so it is never named as the cause); otherwise the
+/// error as Windows gave it.
 pub fn classify(port: u16, error: &io::Error, lookup: &dyn Lookup) -> Problem {
     match error.raw_os_error() {
         Some(code @ (WSAEADDRINUSE | WSAEACCES)) => {
@@ -105,7 +107,7 @@ pub fn classify(port: u16, error: &io::Error, lookup: &dyn Lookup) -> Problem {
                 return Problem::InUse { port, owner };
             }
             if code == WSAEACCES {
-                if let Some(range) = lookup.excluded(port) {
+                if let Some(range) = lookup.excluded(port).filter(|range| !range.administered) {
                     return Problem::Reserved { port, range };
                 }
             }
@@ -410,40 +412,21 @@ pub fn message(problems: &[Problem]) -> String {
     }
     for (range, ports) in &ranges {
         let single = range.start == range.end;
-        let text = if range.administered {
-            let span = if single {
-                format!("port {}", range.start)
-            } else {
-                format!(
-                    "ports {}–{}, which include {},",
-                    range.start,
-                    range.end,
-                    port_list(ports)
-                )
-            };
-            format!(
-                "An administrator excluded {span} from use: `netsh int ipv4 delete excludedportrange protocol=tcp \
-                 startport={} numberofports={}` as administrator removes the exclusion.",
-                range.start,
-                u32::from(range.end) - u32::from(range.start) + 1
-            )
+        let span = if single {
+            format!("port {}", range.start)
         } else {
-            let span = if single {
-                format!("port {}", range.start)
-            } else {
-                format!(
-                    "ports {}–{}, which include {}",
-                    range.start,
-                    range.end,
-                    port_list(ports)
-                )
-            };
             format!(
-                "Windows reserves {span} (a dynamic excluded port range, often from Hyper-V, WSL or Docker): \
-                 restarting the winnat service as administrator (`net stop winnat`, `net start winnat`) usually \
-                 frees it."
+                "ports {}–{}, which include {}",
+                range.start,
+                range.end,
+                port_list(ports)
             )
         };
+        let text = format!(
+            "Windows reserves {span} (a dynamic excluded port range, often from Hyper-V, WSL or Docker): \
+             restarting the winnat service as administrator (`net stop winnat`, `net start winnat`) usually \
+             frees it."
+        );
         sentences.push((ports[0], text));
     }
 
@@ -530,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn a_range_counts_only_for_access_denied_and_only_when_netsh_shows_it() {
+    fn only_a_dynamic_range_counts_and_only_for_access_denied() {
         let ranged = Fake {
             owner: None,
             range: Some(DYNAMIC),
@@ -542,6 +525,22 @@ mod tests {
                 range: DYNAMIC
             }
         );
+        // an administered range never refuses a bind (it only keeps Windows from handing the port out): not the cause
+        let administered = Fake {
+            owner: None,
+            range: Some(Excluded {
+                start: 8081,
+                end: 8081,
+                administered: true,
+            }),
+        };
+        match classify(8081, &os(WSAEACCES), &administered) {
+            Problem::Unidentified { port, error } => {
+                assert_eq!(port, 8081);
+                assert!(error.ends_with("(os error 10013)"), "{error}");
+            }
+            other => panic!("{other:?}"),
+        }
         // "in use" never means a range
         assert!(matches!(
             classify(8081, &os(WSAEADDRINUSE), &ranged),
@@ -636,29 +635,6 @@ mod tests {
             "Windows reserves ports 8030–8129, which include 8081 (a dynamic excluded port range, often from Hyper-V, \
              WSL or Docker): restarting the winnat service as administrator (`net stop winnat`, `net start winnat`) \
              usually frees it."
-        );
-        let one = Excluded {
-            start: 8081,
-            end: 8081,
-            administered: true,
-        };
-        assert_eq!(
-            message(&[Problem::Reserved { port: 8081, range: one }]),
-            "An administrator excluded port 8081 from use: `netsh int ipv4 delete excludedportrange protocol=tcp \
-             startport=8081 numberofports=1` as administrator removes the exclusion."
-        );
-        let wide = Excluded {
-            start: 8000,
-            end: 8099,
-            administered: true,
-        };
-        assert_eq!(
-            message(&[Problem::Reserved {
-                port: 8081,
-                range: wide
-            }]),
-            "An administrator excluded ports 8000–8099, which include 8081, from use: `netsh int ipv4 delete \
-             excludedportrange protocol=tcp startport=8000 numberofports=100` as administrator removes the exclusion."
         );
     }
 
