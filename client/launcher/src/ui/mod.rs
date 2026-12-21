@@ -20,18 +20,19 @@ use windows::Win32::Foundation::{
     GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetDC,
-    GetStockObject, GetSysColor, GetSysColorBrush, GetTextMetricsW, InvalidateRect, ReleaseDC, ScreenToClient,
-    SelectObject, SetBkMode, SetTextColor, COLOR_3DFACE, COLOR_WINDOWTEXT, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HDC, HFONT, NULL_PEN, PAINTSTRUCT, TEXTMETRICW,
-    TRANSPARENT,
+    BeginPaint, CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, Ellipse, EndPaint,
+    FillRect, GetDC, GetStockObject, GetSysColor, GetSysColorBrush, GetTextMetricsW, InflateRect, InvalidateRect,
+    ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, COLOR_3DFACE, COLOR_WINDOWTEXT, DRAW_TEXT_FORMAT,
+    DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HDC, HFONT,
+    NULL_PEN, PAINTSTRUCT, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, INITCOMMONCONTROLSEX_ICC,
-    TOOLTIPS_CLASSW, TTDT_AUTOPOP, TTF_SUBCLASS, TTM_ACTIVATE, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_POP,
-    TTM_SETDELAYTIME, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+    InitCommonControlsEx, DRAWITEMSTRUCT, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
+    INITCOMMONCONTROLSEX_ICC, ODS_DISABLED, ODS_FLAGS, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, TOOLTIPS_CLASSW,
+    TTDT_AUTOPOP, TTF_SUBCLASS, TTM_ACTIVATE, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_POP, TTM_SETDELAYTIME,
+    TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -43,13 +44,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_YESNO,
     MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG, NONCLIENTMETRICSW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE,
     SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
-    WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    WM_DRAWITEM, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
 };
 
 use self::layout::{
-    ID_BROWSE, ID_DETECT, ID_FULLSCREEN, ID_GAME, ID_LOGIN_PORT, ID_PLAY, ID_RESOLUTION, ID_REST_PORT, ID_SERVER,
-    ID_STARTUP, ID_TRAY, ID_WINDOWED,
+    ID_BROWSE, ID_DETECT, ID_FULLSCREEN, ID_GAME, ID_LOGIN_PORT, ID_PLAY, ID_QUIT, ID_RESOLUTION, ID_REST_PORT,
+    ID_SERVER, ID_STARTUP, ID_TRAY, ID_WINDOWED,
 };
 use self::logic::{CloseAction, Dot, StatusView};
 use crate::check::{self, Sequencer, Status};
@@ -83,6 +84,12 @@ const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
 const HEADER_BACK: u32 = 0x0030_2018;
 const HEADER_TITLE: u32 = 0x00FF_FFFF;
 const HEADER_VERSION: u32 = 0x00C8_BEB4;
+// The Quit game button is the red dot's red (#C82828), darker while pressed, the grey dot's grey while disabled; its
+// label is white.
+const QUIT_PRESSED: u32 = 0x001E_1E96;
+const QUIT_LABEL: u32 = 0x00FF_FFFF;
+/// How far inside the Quit game button its focus rectangle lies (96-DPI pixels).
+const QUIT_FOCUS_INSET: i32 = 4;
 
 /// A fixed-size window: caption, close and minimise, no resizing. Its painting never covers the controls.
 fn window_style() -> WINDOW_STYLE {
@@ -156,6 +163,11 @@ struct App {
     pending: RefCell<Option<PlayRequest>>,
     /// The window was closed (X) during a game with the tray checkbox off: exit when the game ends.
     close_pending: Cell<bool>,
+    /// A `KeyWritten` came in this session, whether the window hid then or not: the session's one chance to hide is
+    /// spent (`logic::hides_on`).
+    first_key_seen: Cell<bool>,
+    /// The auto-hide hid the window, and it was not opened or closed (X) since: it comes back when the game ends.
+    auto_hidden: Cell<bool>,
     /// An elevated helper runs (its UAC prompt may be open).
     helper_running: Cell<bool>,
     /// The last failed save that a message box told (see `logic::tell_save_error`).
@@ -225,6 +237,37 @@ unsafe fn text_fits(hdc: HDC, text: &str, rect: RECT) -> bool {
     measured.right <= rect.right && measured.bottom <= rect.bottom
 }
 
+/// The Quit game button's fill in this state (COLORREF).
+fn quit_fill(state: ODS_FLAGS) -> u32 {
+    if state.0 & ODS_DISABLED.0 != 0 {
+        logic::dot_color(Dot::Grey)
+    } else if state.0 & ODS_SELECTED.0 != 0 {
+        QUIT_PRESSED
+    } else {
+        logic::dot_color(Dot::Red)
+    }
+}
+
+/// Paints the Quit game button (`WM_DRAWITEM`): the fill for its state, the label in white in `font`, centred, and a
+/// focus rectangle while it has the keyboard focus (not while Windows hides focus rectangles until a key is used).
+/// The brush made here is freed here, and the DC gets its font back.
+unsafe fn paint_quit(hdc: HDC, rect: RECT, state: ODS_FLAGS, font: HFONT, label: &str, dpi: u32) {
+    let brush = CreateSolidBrush(COLORREF(quit_fill(state)));
+    FillRect(hdc, &rect, brush);
+    let _ = DeleteObject(brush);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, COLORREF(QUIT_LABEL));
+    let previous = SelectObject(hdc, font);
+    draw_text(hdc, label, rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+    SelectObject(hdc, previous);
+    if state.0 & ODS_FOCUS.0 != 0 && state.0 & ODS_NOFOCUSRECT.0 == 0 {
+        let inset = layout::scale(QUIT_FOCUS_INSET, dpi);
+        let mut ring = rect;
+        let _ = InflateRect(&mut ring, -inset, -inset);
+        let _ = DrawFocusRect(hdc, &ring);
+    }
+}
+
 /// The status line's rectangle (dot and text) for this DPI.
 fn status_rect(dpi: u32) -> RECT {
     let (x, y, w, h) = layout::STATUS_TEXT;
@@ -264,6 +307,8 @@ impl App {
             session: RefCell::new(None),
             pending: RefCell::new(None),
             close_pending: Cell::new(false),
+            first_key_seen: Cell::new(false),
+            auto_hidden: Cell::new(false),
             helper_running: Cell::new(false),
             save_error: RefCell::new(None),
             closed: Cell::new(false),
@@ -575,6 +620,23 @@ impl App {
         let _ = EndPaint(self.hwnd, &ps);
     }
 
+    /// `WM_DRAWITEM`: the Quit game button, in the body font for the window's DPI. False for any other control.
+    unsafe fn draw_item(&self, item: &DRAWITEMSTRUCT) -> bool {
+        if item.CtlID != ID_QUIT as u32 {
+            return false;
+        }
+        let label = controls::text(self.hwnd, ID_QUIT);
+        paint_quit(
+            item.hDC,
+            item.rcItem,
+            item.itemState,
+            self.body_font.get(),
+            &label,
+            self.dpi.get(),
+        );
+        true
+    }
+
     // ---- settings and controls -----------------------------------------------------------------------------
 
     /// Puts the saved settings into the controls.
@@ -807,6 +869,7 @@ impl App {
             (ID_BROWSE, controls::BN_CLICKED) => self.browse(),
             (ID_DETECT, controls::BN_CLICKED) => self.detect(),
             (ID_PLAY, controls::BN_CLICKED) => self.press(),
+            (ID_QUIT, controls::BN_CLICKED) => self.quit_game(),
             _ => {}
         }
     }
@@ -822,8 +885,10 @@ impl App {
         }
     }
 
-    /// Makes the window visible and brings it to the front, without touching the status line.
+    /// Makes the window visible and brings it to the front, without touching the status line. A window opened like
+    /// this is no longer auto-hidden: it stays as the user leaves it when the game ends.
     fn reveal(&self) {
+        self.auto_hidden.set(false);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL); // also restores a minimised window
             let _ = SetForegroundWindow(self.hwnd);
@@ -840,14 +905,26 @@ impl App {
     fn on_tray(&self, mouse_message: u32) {
         match mouse_message {
             WM_LBUTTONUP => self.show(),
-            WM_RBUTTONUP => match tray::menu(self.hwnd, !self.gate.is_busy()) {
-                Some(tray::MENU_PLAY) => self.play(),
-                Some(tray::MENU_OPEN) => self.show(),
-                Some(tray::MENU_EXIT) => self.exit(),
-                _ => {}
-            },
+            WM_RBUTTONUP => {
+                // copied out: no borrow may live across the menu's own message loop (rule 2 of Task 13)
+                let session = self.session.borrow().is_some();
+                match tray::menu(self.hwnd, session, !self.gate.is_busy()) {
+                    Some(tray::MENU_PLAY) => self.play(),
+                    Some(tray::MENU_QUIT) => self.quit_game(),
+                    Some(tray::MENU_OPEN) => self.show(),
+                    Some(tray::MENU_EXIT) => self.exit(),
+                    _ => {}
+                }
+            }
             _ => {}
         }
+    }
+
+    /// The tray notice that the relay and the key watcher keep running behind the hidden window.
+    fn notice_keeps_running(&self) {
+        self.notice_shown.set(true);
+        let text = "The login relay and the key watcher stay in the tray while the game runs.";
+        tray::notice(self.hwnd, "WoW Forever keeps running", text);
     }
 
     /// The close button (X): hide to the tray or exit, by the rule in `logic::on_close`. "The game runs" means that a
@@ -855,6 +932,7 @@ impl App {
     /// hidden window, so the tray checkbox decides. If the window goes, the checks' worker later posts its result to
     /// a destroyed window (the inbox is its own, shared): nobody handles it, so no session starts after the exit.
     fn on_close(&self) {
+        self.auto_hidden.set(false); // closed by the user: these rules decide what happens when the game ends
         self.flush_edits();
         let tray_on_close = self.settings.borrow().tray_on_close;
         let game_running = self.session.borrow().is_some();
@@ -869,9 +947,7 @@ impl App {
                 }
                 self.close_pending.set(exit_when_game_ends); // the latest close decides
                 if notice {
-                    self.notice_shown.set(true);
-                    let text = "The login relay and the key watcher stay in the tray while the game runs.";
-                    tray::notice(self.hwnd, "WoW Forever keeps running", text);
+                    self.notice_keeps_running();
                 }
             }
         }
@@ -933,6 +1009,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
         ),
         WM_PAINT => app.paint(),
+        WM_DRAWITEM if app.draw_item(&*(lparam.0 as *const DRAWITEMSTRUCT)) => return LRESULT(1),
         WM_DPICHANGED => {
             let suggested = *(lparam.0 as *const RECT);
             app.apply_dpi(((wparam.0 >> 16) & 0xFFFF) as u32, Some(&suggested));
@@ -1053,7 +1130,82 @@ pub fn run(start_hidden: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, GetPixel, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+
+    #[test]
+    fn the_quit_button_is_red_darker_while_pressed_grey_while_disabled_and_lettered_in_white() {
+        unsafe {
+            let (w, h) = layout::ITEMS
+                .iter()
+                .find(|item| item.id == ID_QUIT)
+                .map(|item| (item.rect.2, item.rect.3))
+                .unwrap();
+            // a 32-bit offscreen bitmap: no window needed, and every colour is kept exactly
+            let hdc = CreateCompatibleDC(None);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(hdc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let previous = SelectObject(hdc, bitmap);
+            let (font, title) = make_fonts(96);
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            // every pixel, row by row, as COLORREF (0x00BBGGRR)
+            let paint = |state: ODS_FLAGS| -> Vec<u32> {
+                paint_quit(hdc, rect, state, font, "Quit game", 96);
+                (0..h)
+                    .flat_map(|y| (0..w).map(move |x| GetPixel(hdc, x, y).0))
+                    .collect()
+            };
+            let normal = paint(ODS_FLAGS(0));
+            assert_eq!(normal[0], 0x002828C8); // #C82828: the red dot's colour
+            assert_eq!(normal[0], logic::dot_color(Dot::Red));
+            let channel = |colour: u32, shift: u32| (colour >> shift) & 0xFF;
+            // the label: light pixels (the fill's green is 0x28), centred across the button
+            let light: Vec<i32> = (0..w * h)
+                .filter(|&i| channel(normal[i as usize], 8) > 0x80)
+                .map(|i| i % w)
+                .collect();
+            assert!(!light.is_empty());
+            let (left, right) = (*light.iter().min().unwrap(), *light.iter().max().unwrap());
+            assert!((left + right - (w - 1)).abs() <= 6, "{left}..{right} of {w}");
+            let pressed = paint(ODS_SELECTED)[0];
+            assert!(channel(pressed, 0) < channel(normal[0], 0), "{pressed:06X}"); // a darker red
+            assert!(channel(pressed, 8) <= channel(normal[0], 8) && channel(pressed, 16) <= channel(normal[0], 16));
+            assert!(channel(pressed, 0) > channel(pressed, 8) && channel(pressed, 0) > channel(pressed, 16));
+            assert_eq!(paint(ODS_DISABLED)[0], logic::dot_color(Dot::Grey));
+            assert_eq!(
+                paint(ODS_FLAGS(ODS_DISABLED.0 | ODS_SELECTED.0))[0],
+                logic::dot_color(Dot::Grey)
+            );
+            // the focus rectangle: inside the edge, and not while Windows hides focus rectangles until a key is used
+            let focused = paint(ODS_FOCUS);
+            assert_ne!(focused, normal);
+            assert!(focused[..w as usize].iter().all(|&p| p == normal[0])); // the top row is the fill
+            assert_eq!(paint(ODS_FLAGS(ODS_FOCUS.0 | ODS_NOFOCUSRECT.0)), normal);
+            SelectObject(hdc, previous);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteObject(font);
+            let _ = DeleteObject(title);
+            let _ = DeleteDC(hdc);
+        }
+    }
 
     #[test]
     fn the_status_text_is_measured_as_painted_and_a_word_wider_than_the_box_does_not_fit() {

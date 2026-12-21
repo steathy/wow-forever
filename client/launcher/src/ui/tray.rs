@@ -11,6 +11,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
+use crate::winutil::wide;
+
 /// The message the tray icon sends to the window; its `lparam` is the mouse message.
 pub const CALLBACK: u32 = WM_APP + 2;
 pub const MENU_PLAY: u32 = 1;
@@ -93,12 +95,15 @@ pub fn remove(hwnd: HWND) {
     }
 }
 
-/// Shows the right-click menu (Play / Open / Exit) at the mouse; returns what was chosen.
-pub fn menu(hwnd: HWND, play_enabled: bool) -> Option<u32> {
+/// Shows the right-click menu at the mouse: Quit game… during a session, Play otherwise (`first_item`), then Open /
+/// Exit. Returns what was chosen.
+pub fn menu(hwnd: HWND, session: bool, play_enabled: bool) -> Option<u32> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        let play = if play_enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-        let _ = AppendMenuW(menu, play, MENU_PLAY as usize, w!("Play"));
+        let (first, label, enabled) = first_item(session, play_enabled);
+        let flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let label = wide(label);
+        let _ = AppendMenuW(menu, flags, first as usize, PCWSTR(label.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, w!("Open"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("Exit"));

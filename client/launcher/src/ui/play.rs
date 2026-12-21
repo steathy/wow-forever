@@ -1,19 +1,24 @@
-//! The Play flow: the checks on a worker thread, the questions, the session, and what the session reports.
+//! The Play flow: the checks on a worker thread, the questions, the session, what the session reports (the window
+//! hides at the first key written and comes back when the game ends), and Quit game.
+use std::sync::Arc;
 use std::thread;
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindowVisible, PostMessageW, IDYES, MB_ICONQUESTION, MB_ICONWARNING, MB_YESNO, WM_CLOSE,
+    IsWindowVisible, PostMessageW, ShowWindow, IDYES, MB_ICONQUESTION, MB_ICONWARNING, MB_YESNO, SW_HIDE, SW_SHOW,
+    WM_CLOSE,
 };
 
 use super::layout::{
-    ID_BROWSE, ID_DETECT, ID_FULLSCREEN, ID_GAME, ID_LOGIN_PORT, ID_RESOLUTION, ID_REST_PORT, ID_SERVER, ID_WINDOWED,
+    ID_BROWSE, ID_DETECT, ID_FULLSCREEN, ID_GAME, ID_LOGIN_PORT, ID_PLAY, ID_QUIT, ID_RESOLUTION, ID_REST_PORT,
+    ID_SERVER, ID_WINDOWED,
 };
 use super::logic::{self, Dot, StatusView};
 use super::{controls, tray, App, Note};
 use crate::check::{self, Status};
 use crate::display;
-use crate::session::{self, Decision, Event, PlayRequest, RealSystem, StartError};
+use crate::session::{self, Decision, Event, PlayRequest, RealSystem, Session, StartError};
 
 impl App {
     /// The button when it says "Play" (`press`), and Play in the tray menu.
@@ -90,6 +95,8 @@ impl App {
             Ok(session) => {
                 let text = logic::running_text(session.pid());
                 *self.session.borrow_mut() = Some(session);
+                self.first_key_seen.set(false); // the new session's one chance to hide is still to come
+                self.show_quit(true);
                 self.set_view(StatusView::new(Dot::Amber, text));
                 tray::set_tip(self.hwnd, logic::tray_tip(true));
             }
@@ -102,6 +109,7 @@ impl App {
         *self.pending.borrow_mut() = None;
         self.gate.finish();
         self.set_running(false);
+        self.show_quit(false);
         self.set_view(view);
         if !self.is_visible() {
             self.reveal(); // Play came from the tray menu: the reason must be seen
@@ -116,22 +124,84 @@ impl App {
         }
         let server = self.settings.borrow().server.clone();
         self.set_view(logic::view_of_event(&event, &server));
+        if event == Event::KeyWritten {
+            // the session's one chance to hide, whether the window hides now or not
+            let first_key_seen = self.first_key_seen.replace(true);
+            let tray_icon = tray::exists(self.hwnd, logic::tray_tip(true));
+            if logic::hides_on(&event, first_key_seen, self.is_visible(), tray_icon) {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.auto_hidden.set(true);
+                if !self.notice_shown.get() {
+                    self.notice_keeps_running();
+                }
+            }
+        }
         if event != Event::Ended {
             return;
         }
-        // the game exited: the session has stopped its relay and closed its handles
+        // the game exited: the watcher has stopped the relay and closed its handle; the session's own goes with it
         let ended = self.session.borrow_mut().take();
         drop(ended); // waits for the watcher thread, which is returning
         self.gate.finish();
         self.set_running(false);
+        self.show_quit(false);
         tray::set_tip(self.hwnd, logic::tray_tip(false));
-        // The tray rule: the window was closed (X) during the game with the tray checkbox off and is still
+        // The tray rule first: the window was closed (X) during the game with the tray checkbox off and is still
         // hidden, so it closes now, by the close button's own rule. The close is posted, never done here: this
-        // handler runs inside the inbox loop, which goes on after it returns.
-        if self.close_pending.replace(false) && !self.is_visible() {
+        // handler runs inside the inbox loop, which goes on after it returns. Otherwise a window that the auto-hide
+        // hid, and that is still hidden, comes back (with "The game was closed.").
+        let close_pending = self.close_pending.replace(false);
+        let auto_hidden = self.auto_hidden.replace(false); // it ends with the session
+        let visible = self.is_visible();
+        if close_pending && !visible {
             unsafe {
                 let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
+        } else if logic::comes_back(auto_hidden, visible, close_pending) {
+            self.reveal();
+        }
+    }
+
+    /// The status row shows the red Quit game button while a session runs and Play otherwise; the keyboard focus
+    /// moves with it.
+    fn show_quit(&self, quit: bool) {
+        let (shown, hidden) = if quit { (ID_QUIT, ID_PLAY) } else { (ID_PLAY, ID_QUIT) };
+        let (shown, hidden) = (controls::get(self.hwnd, shown), controls::get(self.hwnd, hidden));
+        unsafe {
+            let _ = ShowWindow(shown, SW_SHOW);
+            if GetFocus() == hidden {
+                let _ = SetFocus(shown);
+            }
+            let _ = ShowWindow(hidden, SW_HIDE);
+        }
+    }
+
+    /// Quit game (the button, or Quit game… in the tray menu): asks first, then ends only the game the user
+    /// confirmed. The session's handle is taken before the question; after Yes it is used only while the session
+    /// still holds it, and `terminate` leaves a game alone that has exited meanwhile. The watcher's `Ended` does the
+    /// rest (the relay stops, "The game was closed.", Play returns).
+    pub(super) fn quit_game(&self) {
+        let game = self.session.borrow().as_ref().map(Session::game);
+        let Some(game) = game else {
+            return;
+        };
+        // no borrow lives on into the message box's own message loop (rule 2 of Task 13)
+        if self.message(logic::QUIT_QUESTION, MB_YESNO | MB_ICONWARNING) != IDYES {
+            return;
+        }
+        let same = self
+            .session
+            .borrow()
+            .as_ref()
+            .map_or(false, |session| Arc::ptr_eq(&session.game(), &game));
+        if !same {
+            return; // the session ended while the box was open (and perhaps another started)
+        }
+        if let Err(error) = game.terminate() {
+            let text = logic::quit_failed(error.raw_os_error(), &error.to_string());
+            self.message(&text, MB_ICONWARNING);
         }
     }
 
