@@ -24,6 +24,7 @@ const ES_AUTOHSCROLL: u32 = 0x0080;
 const ES_NUMBER: u32 = 0x2000;
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
+const BS_OWNERDRAW: u32 = 0x000B;
 const CBS_DROPDOWNLIST: u32 = 0x0003;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -40,7 +41,8 @@ pub const CBN_SELCHANGE: u32 = 1;
 const COMBO_DROP: i32 = 240;
 
 /// Creates one child control, without a position yet (`place` gives it one). Every control but the second
-/// radio button starts a group, so the two radio buttons form one.
+/// radio button starts a group, so the two radio buttons form one. An owner-drawn button starts hidden (Quit game
+/// shows in Play's place while a session runs).
 pub unsafe fn create(parent: HWND, item: &Item) -> HWND {
     let (class, style, ex_style) = match item.kind {
         Kind::Label => (w!("STATIC"), SS_NOPREFIX | SS_CENTERIMAGE | WS_GROUP, 0),
@@ -55,13 +57,15 @@ pub unsafe fn create(parent: HWND, item: &Item) -> HWND {
         Kind::Radio => (w!("BUTTON"), BS_AUTORADIOBUTTON, 0),
         Kind::Check => (w!("BUTTON"), BS_AUTOCHECKBOX | WS_TABSTOP | WS_GROUP, 0),
         Kind::Combo => (w!("COMBOBOX"), CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP, 0),
+        Kind::OwnerDrawn => (w!("BUTTON"), BS_OWNERDRAW | WS_TABSTOP | WS_GROUP, 0),
     };
+    let visible = if item.kind == Kind::OwnerDrawn { 0 } else { WS_VISIBLE.0 };
     let text = wide(item.text);
     CreateWindowExW(
         WINDOW_EX_STYLE(ex_style),
         class,
         PCWSTR(text.as_ptr()),
-        WINDOW_STYLE(style | WS_CHILD.0 | WS_VISIBLE.0),
+        WINDOW_STYLE(style | WS_CHILD.0 | visible),
         0,
         0,
         0,

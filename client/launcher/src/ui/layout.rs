@@ -11,8 +11,10 @@ pub const ID_FULLSCREEN: i32 = 108;
 pub const ID_RESOLUTION: i32 = 109;
 pub const ID_TRAY: i32 = 110;
 pub const ID_STARTUP: i32 = 111;
-/// The status row's one button: Play, or the fix that Play needs first (`logic::button_label`).
+/// The status row's button: Play, or the fix that Play needs first (`logic::button_label`).
 pub const ID_PLAY: i32 = 113;
+/// The red Quit game button, in Play's place while a session runs (Play is hidden then).
+pub const ID_QUIT: i32 = 114;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -27,6 +29,8 @@ pub enum Kind {
     Check,
     /// A drop-down list.
     Combo,
+    /// A push button that the window paints itself (`WM_DRAWITEM`), created hidden.
+    OwnerDrawn,
 }
 
 /// One control: its id, kind, text, and rectangle (x, y, width, height) at 96 DPI.
@@ -78,6 +82,7 @@ pub const ITEMS: &[Item] = &[
     ),
     item(ID_STARTUP, Kind::Check, "Start with Windows", (400, 176, 196, 22)),
     item(ID_PLAY, Kind::Button, "Play", (488, 206, 116, 34)),
+    item(ID_QUIT, Kind::OwnerDrawn, "Quit game", (488, 206, 116, 34)),
 ];
 
 /// A size or position at 96 DPI, for a monitor with this DPI (rounded).
@@ -101,9 +106,18 @@ mod tests {
 
     type Rect = (i32, i32, i32, i32);
 
-    fn everything() -> Vec<(String, Rect)> {
-        let mut all: Vec<(String, Rect)> = ITEMS
+    /// The two buttons of the status row: the window shows one of them, Play or (during a session) Quit game.
+    const STATUS_BUTTONS: [i32; 2] = [ID_PLAY, ID_QUIT];
+
+    /// The controls the window shows when `button` is the status row's visible button.
+    fn shown(button: i32) -> impl Iterator<Item = &'static Item> {
+        ITEMS
             .iter()
+            .filter(move |item| item.id == button || !STATUS_BUTTONS.contains(&item.id))
+    }
+
+    fn everything(button: i32) -> Vec<(String, Rect)> {
+        let mut all: Vec<(String, Rect)> = shown(button)
             .map(|item| (format!("{} {:?}", item.id, item.text), item.rect))
             .collect();
         all.push(("status dot".into(), STATUS_DOT));
@@ -131,6 +145,7 @@ mod tests {
             ID_TRAY,
             ID_STARTUP,
             ID_PLAY,
+            ID_QUIT,
         ] {
             assert!(ids.contains(&id), "{id}");
         }
@@ -138,48 +153,53 @@ mod tests {
 
     #[test]
     fn everything_lies_below_the_header_and_inside_the_margins() {
-        for (name, (x, y, w, h)) in everything() {
-            assert!(w > 0 && h > 0, "{name}");
-            assert!(x >= MARGIN && x + w <= CLIENT.0 - MARGIN, "{name}");
-            assert!(y >= HEADER_HEIGHT + MARGIN && y + h <= CLIENT.1 - MARGIN, "{name}");
+        for button in STATUS_BUTTONS {
+            for (name, (x, y, w, h)) in everything(button) {
+                assert!(w > 0 && h > 0, "{name}");
+                assert!(x >= MARGIN && x + w <= CLIENT.0 - MARGIN, "{name}");
+                assert!(y >= HEADER_HEIGHT + MARGIN && y + h <= CLIENT.1 - MARGIN, "{name}");
+            }
         }
     }
 
     #[test]
     fn nothing_overlaps() {
-        let all = everything();
-        for (i, (a_name, a)) in all.iter().enumerate() {
-            for (b_name, b) in &all[i + 1..] {
-                let apart = a.0 + a.2 <= b.0 || b.0 + b.2 <= a.0 || a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1;
-                assert!(apart, "{a_name} overlaps {b_name}");
+        for button in STATUS_BUTTONS {
+            let all = everything(button);
+            for (i, (a_name, a)) in all.iter().enumerate() {
+                for (b_name, b) in &all[i + 1..] {
+                    let apart = a.0 + a.2 <= b.0 || b.0 + b.2 <= a.0 || a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1;
+                    assert!(apart, "{a_name} overlaps {b_name}");
+                }
             }
         }
     }
 
     #[test]
     fn the_tab_order_is_the_reading_order() {
-        let order: Vec<i32> = ITEMS
-            .iter()
-            .filter(|item| item.kind != Kind::Label)
-            .map(|item| item.id)
-            .collect();
-        assert_eq!(
-            order,
-            vec![
-                ID_GAME,
-                ID_BROWSE,
-                ID_DETECT,
-                ID_SERVER,
-                ID_LOGIN_PORT,
-                ID_REST_PORT,
-                ID_WINDOWED,
-                ID_FULLSCREEN,
-                ID_RESOLUTION,
-                ID_TRAY,
-                ID_STARTUP,
-                ID_PLAY
-            ]
-        );
+        for button in STATUS_BUTTONS {
+            let order: Vec<i32> = shown(button)
+                .filter(|item| item.kind != Kind::Label)
+                .map(|item| item.id)
+                .collect();
+            assert_eq!(
+                order,
+                vec![
+                    ID_GAME,
+                    ID_BROWSE,
+                    ID_DETECT,
+                    ID_SERVER,
+                    ID_LOGIN_PORT,
+                    ID_REST_PORT,
+                    ID_WINDOWED,
+                    ID_FULLSCREEN,
+                    ID_RESOLUTION,
+                    ID_TRAY,
+                    ID_STARTUP,
+                    button
+                ]
+            );
+        }
         // the two radio buttons are neighbours, the first one opens the group
         let kinds: Vec<Kind> = ITEMS
             .iter()
@@ -206,12 +226,20 @@ mod tests {
 
     #[test]
     fn the_status_row_has_one_button() {
-        let buttons: Vec<i32> = ITEMS
-            .iter()
-            .filter(|item| item.kind == Kind::Button)
-            .map(|item| item.id)
-            .collect();
-        assert_eq!(buttons, vec![ID_BROWSE, ID_DETECT, ID_PLAY]);
+        for button in STATUS_BUTTONS {
+            let buttons: Vec<i32> = shown(button)
+                .filter(|item| matches!(item.kind, Kind::Button | Kind::OwnerDrawn))
+                .map(|item| item.id)
+                .collect();
+            assert_eq!(buttons, vec![ID_BROWSE, ID_DETECT, button]);
+        }
+    }
+
+    #[test]
+    fn quit_game_is_drawn_in_plays_place() {
+        assert_eq!(rect_of(ID_QUIT), rect_of(ID_PLAY));
+        let quit = ITEMS.iter().find(|item| item.id == ID_QUIT).unwrap();
+        assert_eq!((quit.kind, quit.text), (Kind::OwnerDrawn, "Quit game"));
     }
 
     #[test]

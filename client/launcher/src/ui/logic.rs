@@ -222,6 +222,35 @@ pub fn view_of_event(event: &Event, server: &str) -> StatusView {
     }
 }
 
+/// Whether the window hides to the tray on this session event. The first `KeyWritten` of a session is its one
+/// chance, whatever happens then: it hides a window that is visible while the tray icon exists. A window that was
+/// hidden then (Play from the tray menu) and opened later stays open on a later `KeyWritten` (a game that rebuilds
+/// its key table gets the key again), and without a tray icon the window never hides. `first_key_seen`: a
+/// `KeyWritten` came before in this session.
+pub fn hides_on(event: &Event, first_key_seen: bool, visible: bool, tray_icon: bool) -> bool {
+    *event == Event::KeyWritten && !first_key_seen && visible && tray_icon
+}
+
+/// Whether the window comes back when the game ends: only when the auto-hide hid it and it is still hidden. The tray
+/// rule wins: with X pressed during the game (`close_pending`) the launcher exits instead.
+pub fn comes_back(auto_hidden: bool, visible: bool, close_pending: bool) -> bool {
+    auto_hidden && !visible && !close_pending
+}
+
+/// Quit game asks first (Yes/No).
+pub const QUIT_QUESTION: &str = "Force the game to close? Windows ends it at once, as if it crashed.";
+
+/// The message box when Windows refuses to end the game: Windows' number (if any) and text; the hint only for access
+/// denied.
+pub fn quit_failed(code: Option<i32>, text: &str) -> String {
+    let hint = if code == Some(5) {
+        " The game probably runs as administrator: close it in the game."
+    } else {
+        ""
+    };
+    format!("The game could not be closed: {text}.{hint}")
+}
+
 /// The status line right after a session started.
 pub fn running_text(pid: u32) -> String {
     format!(
@@ -667,6 +696,89 @@ mod tests {
         );
         assert_eq!(view(Event::Ended), StatusView::new(Dot::Grey, "The game was closed."));
         assert!(running_text(4242).contains("process 4242") && running_text(4242).contains("Log in"));
+    }
+
+    #[test]
+    fn only_the_first_key_written_hides_a_visible_window_with_a_tray_icon() {
+        let events = [
+            Event::Connected,
+            Event::RelayError("1119: refused".into()),
+            Event::KeyWritten,
+            Event::KeyRewritten,
+            Event::WriteFailed {
+                code: Some(5),
+                text: "x".into(),
+            },
+            Event::SeveralTables(2),
+            Event::Ended,
+        ];
+        let mut hiding = Vec::new();
+        for event in &events {
+            for first_key_seen in [false, true] {
+                for visible in [false, true] {
+                    for tray_icon in [false, true] {
+                        if hides_on(event, first_key_seen, visible, tray_icon) {
+                            hiding.push((event.clone(), first_key_seen, visible, tray_icon));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(hiding, vec![(Event::KeyWritten, false, true, true)]);
+    }
+
+    #[test]
+    fn a_window_opened_after_the_first_key_written_stays_open() {
+        // the review's case: Play from the tray menu (hidden), the first KeyWritten, the window opened, then the game
+        // rebuilds its key table and the key is written again
+        let mut first_key_seen = false;
+        for (event, visible) in [
+            (Event::KeyWritten, false),
+            (Event::KeyRewritten, true),
+            (Event::KeyWritten, true),
+        ] {
+            assert!(!hides_on(&event, first_key_seen, visible, true), "{event:?}");
+            first_key_seen |= event == Event::KeyWritten; // as the window does: hidden or not
+        }
+        // no tray icon at the first KeyWritten: nothing hides then, and the chance is spent
+        assert!(!hides_on(&Event::KeyWritten, false, true, false));
+        assert!(!hides_on(&Event::KeyWritten, true, true, true));
+    }
+
+    #[test]
+    fn the_window_comes_back_only_from_the_auto_hide_and_never_against_x() {
+        let mut back = Vec::new();
+        for auto_hidden in [false, true] {
+            for visible in [false, true] {
+                for close_pending in [false, true] {
+                    if comes_back(auto_hidden, visible, close_pending) {
+                        back.push((auto_hidden, visible, close_pending));
+                    }
+                }
+            }
+        }
+        assert_eq!(back, vec![(true, false, false)]);
+    }
+
+    #[test]
+    fn quit_asks_first_and_a_refusal_gives_windows_text() {
+        assert_eq!(
+            QUIT_QUESTION,
+            "Force the game to close? Windows ends it at once, as if it crashed."
+        );
+        let denied = std::io::Error::from_raw_os_error(5);
+        assert_eq!(
+            quit_failed(denied.raw_os_error(), &denied.to_string()),
+            format!(
+                "The game could not be closed: {denied}. The game probably runs as administrator: close it in the game."
+            )
+        );
+        let gone = std::io::Error::from_raw_os_error(87);
+        assert_eq!(
+            quit_failed(gone.raw_os_error(), &gone.to_string()),
+            format!("The game could not be closed: {gone}.")
+        );
+        assert!(quit_failed(None, "x").ends_with(": x.")); // no number: no hint
     }
 
     #[test]

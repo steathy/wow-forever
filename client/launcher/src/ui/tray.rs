@@ -16,8 +16,19 @@ pub const CALLBACK: u32 = WM_APP + 2;
 pub const MENU_PLAY: u32 = 1;
 pub const MENU_OPEN: u32 = 2;
 pub const MENU_EXIT: u32 = 3;
+pub const MENU_QUIT: u32 = 4;
 /// The launcher has one tray icon.
 const ICON_ID: u32 = 1;
+
+/// The menu's first item (id, label, enabled): Quit game… during a session; otherwise Play, greyed while Play's
+/// checks run.
+pub fn first_item(session: bool, play_enabled: bool) -> (u32, &'static str, bool) {
+    if session {
+        (MENU_QUIT, "Quit game…", true)
+    } else {
+        (MENU_PLAY, "Play", play_enabled)
+    }
+}
 
 /// Copies `text` into a fixed UTF-16 field, cut to fit, with a terminating zero.
 fn copy_text(target: &mut [u16], text: &str) {
@@ -131,7 +142,17 @@ mod tests {
     #[test]
     fn menu_ids_are_not_zero_and_differ() {
         // 0 is what the menu returns when nothing was chosen
-        assert!(MENU_PLAY != 0 && MENU_OPEN != 0 && MENU_EXIT != 0);
-        assert!(MENU_PLAY != MENU_OPEN && MENU_OPEN != MENU_EXIT && MENU_PLAY != MENU_EXIT);
+        let ids = [MENU_PLAY, MENU_QUIT, MENU_OPEN, MENU_EXIT];
+        assert!(ids.iter().all(|&id| id != 0));
+        for (i, id) in ids.iter().enumerate() {
+            assert!(!ids[i + 1..].contains(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn during_a_session_the_menu_offers_quit_game_in_place_of_play() {
+        assert_eq!(first_item(true, false), (MENU_QUIT, "Quit game…", true));
+        assert_eq!(first_item(false, true), (MENU_PLAY, "Play", true));
+        assert_eq!(first_item(false, false), (MENU_PLAY, "Play", false)); // Play's checks run: greyed
     }
 }
