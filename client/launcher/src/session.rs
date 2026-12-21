@@ -1,5 +1,7 @@
-//! One play session: the checks before it, the relay, the game start or attach, and the key watcher.
+//! One play session: the checks before it, the relay, the game start or attach, the key watcher, and the session's
+//! own handle to its game (Quit).
 
+use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,6 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
 
 use crate::keys::{self, GameProcess, Memory, ProcessMemory, Scanner, TableState};
 use crate::ports::{self, Problem};
@@ -262,14 +269,81 @@ pub fn start(
             });
         }
     };
+    // the session's own handle, for Quit: opened while the watcher's handle is open, so the id still names this game
+    let own = Arc::new(Game::open(pid));
     let stop = Arc::new(AtomicBool::new(false));
     let (key, group, stop_flag) = (req.key, req.group, stop.clone());
     let thread = thread::spawn(move || watch(game, relay, key, group, stop_flag, on_event));
     Ok(Session {
         pid,
+        game: own,
         stop,
         thread: Some(thread),
     })
+}
+
+/// What `Game::terminate` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quit {
+    /// Windows was asked to end the game; the watcher reports `Event::Ended` when it has.
+    Closed,
+    /// The game had already exited: nothing was done.
+    AlreadyEnded,
+}
+
+/// The session's own handle to its game, with only the rights Quit needs: end it, and see whether it has exited.
+/// The watcher closes its handle before it posts `Ended`, so a process id alone could name another process by then;
+/// this handle keeps naming the game while anyone holds it.
+pub struct Game {
+    /// The handle, or Windows' error number when it refused the handle at session start.
+    handle: Result<HANDLE, i32>,
+}
+
+/// Shared, so that Quit can hold the confirmed game's handle through its question: `Arc::ptr_eq` tells whether the
+/// session still holds the same one.
+pub type GameHandle = Arc<Game>;
+
+// The handle is only a number that the process owns; it may be used from any thread.
+unsafe impl Send for Game {}
+unsafe impl Sync for Game {}
+
+impl Game {
+    fn open(pid: u32) -> Game {
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) };
+        Game {
+            handle: handle.map_err(|e| crate::winutil::win32_code(e.code().0)),
+        }
+    }
+
+    /// Ends the game (exit code 1), unless it has already exited. Windows refuses to end a process that has ended:
+    /// a refusal after which the game has exited is `AlreadyEnded` too. Otherwise Windows' error, also the one it
+    /// gave for the handle at session start.
+    pub fn terminate(&self) -> io::Result<Quit> {
+        let handle = self.handle.map_err(io::Error::from_raw_os_error)?;
+        if has_ended(handle) {
+            return Ok(Quit::AlreadyEnded);
+        }
+        match unsafe { TerminateProcess(handle, 1) } {
+            Ok(()) => Ok(Quit::Closed),
+            Err(_) if has_ended(handle) => Ok(Quit::AlreadyEnded),
+            Err(e) => Err(crate::winutil::io_error(&e)),
+        }
+    }
+}
+
+/// The process's handle is signalled: it has exited.
+fn has_ended(handle: HANDLE) -> bool {
+    unsafe { WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 }
+}
+
+impl Drop for Game {
+    fn drop(&mut self) {
+        if let Ok(handle) = self.handle {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
 }
 
 /// What the watcher reports; the window turns each into the status line.
@@ -287,7 +361,8 @@ pub enum Event {
     WriteFailed { code: Option<i32>, text: String },
     /// This many tables exist and none is remembered: nothing is written.
     SeveralTables(usize),
-    /// The game exited: the relay is stopped and the handles are closed.
+    /// The game exited: the relay is stopped and the watcher's handle is closed (the session's own handle stays until
+    /// the session is dropped).
     Ended,
 }
 
@@ -435,9 +510,10 @@ fn watch(
     }
 }
 
-/// A running session: the relay and the watcher thread.
+/// A running session: the relay, the watcher thread, and the session's own handle to its game.
 pub struct Session {
     pid: u32,
+    game: GameHandle,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -446,6 +522,11 @@ impl Session {
     /// The game's process id.
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// The session's handle to its game (shared: the same one for the session's whole life).
+    pub fn game(&self) -> GameHandle {
+        self.game.clone()
     }
 
     /// Stops the relay and the key watcher and waits for them (at most one watcher round). The game keeps
@@ -1234,6 +1315,53 @@ mod tests {
         }
         assert!(!dir.path().join("WTF").exists());
         assert_eq!(system.launched(), 0);
+    }
+
+    #[test]
+    fn quit_ends_a_running_game_and_the_session_ends_once() {
+        let dir = game_dir();
+        let system = FakeSystem::new();
+        let req = request(dir.path());
+        let (emit, said) = events();
+        let mut session = start(&req, &Decision::Launch, &system, emit).unwrap();
+        assert!(wait_event(&said, Event::KeyWritten));
+        let game = session.game();
+        assert!(Arc::ptr_eq(&game, &session.game())); // one handle for the session's whole life
+        assert_eq!(game.terminate().unwrap(), Quit::Closed);
+        assert!(wait_event(&said, Event::Ended)); // the watcher saw the end
+        assert!(ports_are_free(&req));
+        assert_eq!(system.standins.lock().unwrap()[0].exit_code(), Some(1));
+        assert_eq!(game.terminate().unwrap(), Quit::AlreadyEnded); // never closed twice
+        session.stop(); // the watcher has returned: nothing more comes
+        assert!(said.try_iter().all(|event| event != Event::Ended)); // Ended once
+    }
+
+    #[test]
+    fn a_game_that_exits_before_the_answer_is_left_to_the_watcher() {
+        // the review's case: Quit takes the session's handle and asks; the game exits before the answer, and its
+        // Ended is not handled yet
+        let dir = game_dir();
+        let system = FakeSystem::new();
+        let req = request(dir.path());
+        let (emit, said) = events();
+        let mut session = start(&req, &Decision::Launch, &system, emit).unwrap();
+        let game = session.game(); // taken before the question
+        system.standins.lock().unwrap()[0].kill(); // the game exits while the question is open
+        assert_eq!(game.terminate().unwrap(), Quit::AlreadyEnded); // no close attempt, no error
+        assert!(wait_event(&said, Event::Ended));
+        assert!(ports_are_free(&req));
+        session.stop();
+        assert!(said.try_iter().all(|event| event != Event::Ended)); // one Ended
+    }
+
+    #[test]
+    fn a_game_handle_that_windows_refuses_is_kept_as_its_error() {
+        let refused = Game::open(0xFFFF_FFF0); // no such process
+        let error = refused.terminate().unwrap_err();
+        assert!(error.raw_os_error().is_some(), "{error}"); // Windows says why
+        assert!(error.to_string().contains("(os error"), "{error}");
+        // the same error each time
+        assert_eq!(refused.terminate().unwrap_err().raw_os_error(), error.raw_os_error());
     }
 
     #[test]

@@ -265,6 +265,11 @@ impl StandIn {
         false
     }
 
+    /// The process's exit code once it has ended; `None` while it runs.
+    pub fn exit_code(&mut self) -> Option<i32> {
+        self.child.try_wait().ok().flatten().and_then(|status| status.code())
+    }
+
     /// Ends the process (the "game" was closed).
     pub fn kill(&mut self) {
         let _ = self.child.kill();
